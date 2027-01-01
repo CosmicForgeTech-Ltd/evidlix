@@ -1,0 +1,38 @@
+/* Atlassian's published dark theme values (@atlaskit/tokens), limited to the tokens used. */
+html[data-color-mode='dark'] {
+  color-scheme: dark;
+  --ds-background-disabled: #e3e4f21f;
+  --ds-background-input: #242528;
+  --ds-background-neutral: #ceced912;
+  --ds-background-neutral-subtle-hovered: #ceced912;
+  --ds-background-selected: #1c2b42;
+  --ds-background-brand-bold: #669df1;
+  --ds-background-brand-bold-hovered: #8fb8f6;
+  --ds-background-danger: #42221f;
+  --ds-background-danger-bold: #f87168;
+  --ds-background-danger-bold-hovered: #fd9891;
+  --ds-background-warning: #3a2c1f;
+  --ds-background-success: #28311b;
+  --ds-background-information: #1c2b42;
+  --ds-border: #e3e4f21f;
+  --ds-border-focused: #8fb8f6;
+  --ds-border-input: #7e8188;
+  --ds-border-selected: #669df1;
+  --ds-border-danger: #f15b50;
+  --ds-border-success: #82b536;
+  --ds-text: #cecfd2;
+  --ds-text-disabled: #e5e9f640;
+  --ds-text-inverse: #1f1f21;
+  --ds-text-selected: #669df1;
+  --ds-text-danger: #fd9891;
+  --ds-text-warning: #fbc828;
+  --ds-text-success: #b3df72;
+  --ds-text-information: #8fb8f6;
+  --ds-text-subtlest: #96999e;
+  --ds-text-subtle: #a9abaf;
+  --ds-link: #669df1;
+  --ds-blanket: #10121499;
+  --ds-surface: #1f1f21;
+  --ds-surface-overlay: #2b2c2f;
+  --ds-shadow-overlay: 0px 0px 0px 1px #bdbdbd1f, 0px 8px 12px #0104045c, 0px 0px 1px 1px #01040480;
+}

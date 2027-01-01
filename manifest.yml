@@ -1,0 +1,50 @@
+app:
+  # Issued by `forge register`; supplied per machine/pipeline, never guessed.
+  id: 'ari:cloud:ecosystem::app/${EVIDLIX_APP_ID}'
+  runtime:
+    name: nodejs24.x
+  licensing:
+    enabled: true
+
+environment:
+  variables:
+    - EVIDLIX_APP_ID
+
+modules:
+  jira:globalPage:
+    - key: evidlix-global-page
+      title: Evidlix
+      resource: app
+      resolver:
+        function: resolver
+      layout: native
+      icon: resource:app;icon.svg
+  jira:issueNavigatorAction:
+    - key: evidlix-navigator-action
+      title: Prepare handover with Evidlix
+      tooltip: Package the selected work items for a client
+      resource: app
+      resolver:
+        function: resolver
+      viewportSize: max
+      icon: resource:app;icon.svg
+  jira:adminPage:
+    - key: evidlix-admin-page
+      title: Evidlix
+      resource: app
+      resolver:
+        function: resolver
+      layout: native
+      icon: resource:app;icon.svg
+  function:
+    - key: resolver
+      handler: index.handler
+
+resources:
+  - key: app
+    path: static/app/dist
+
+permissions:
+  scopes:
+    - read:jira-work
+    - storage:app
