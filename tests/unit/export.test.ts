@@ -508,6 +508,58 @@ describe('selection and bounds', () => {
     expect(pkg.counts.commentsIncluded).toBe(230 + 249);
   });
 
+  it('matches a hand-calculated result for 500 mixed items', async () => {
+    const issues = manyIssues(500);
+    // One work item with 100 files that share a name, and one without any.
+    issues[0].files = Array.from({ length: 100 }, (_, n) => ({
+      id: String(700_000 + n),
+      filename: 'same-name.txt',
+      bytes: bytesOf(`copy ${n}`),
+    }));
+    issues[1].files = [];
+    // 20 restricted comments that each bring a file.
+    for (const item of issues.slice(10, 30)) {
+      item.comments!.push({
+        id: `6${item.id}`,
+        body: doc('RESTRICTED-TEXT'),
+        visibility: { type: 'role', value: 'Developers' },
+        renderedBody: `<a href="/rest/api/3/attachment/content/8${item.id}">x</a>`,
+      });
+      item.files!.push({
+        id: `8${item.id}`,
+        filename: 'RESTRICTED-NAME.txt',
+        bytes: bytesOf('RESTRICTED-BYTES'),
+      });
+    }
+    // 5 secured items, and 1 file that can no longer be downloaded.
+    for (const item of issues.slice(40, 45)) item.security = { id: '1', name: 'RESTRICTED-LEVEL' };
+    const fake = new FakeJira(issues);
+    fake.fault = (call) => (call.path.includes('/content/900100') ? { status: 404 } : undefined);
+
+    const { pkg, everything, files } = await exportAll(fake);
+    expect(pkg.state).toBe('PARTIAL');
+    expect(pkg.counts).toMatchObject({
+      issuesRequested: 500,
+      issuesIncluded: 495,
+      commentsIncluded: 495,
+      // 498 single files, less 5 secured and 1 missing, plus the 100.
+      filesIncluded: 592,
+    });
+    const tally: Record<string, number> = {};
+    for (const { type, reason } of pkg.ledger) {
+      if (reason && type !== 'field')
+        tally[`${type} ${reason}`] = (tally[`${type} ${reason}`] ?? 0) + 1;
+    }
+    expect(tally).toEqual({
+      'issue SECURED_ISSUE': 5,
+      'comment RESTRICTED_COMMENT': 20,
+      'attachment RESTRICTED_FILE': 20,
+      'attachment DOWNLOAD_FAILED': 1,
+    });
+    expect([...files.keys()].filter((path) => path.includes('same-name'))).toHaveLength(100);
+    expect(everything()).not.toContain('RESTRICTED-');
+  }, 60_000);
+
   it.each([500, 2000])(
     'handles %i work items completely',
     async (count) => {

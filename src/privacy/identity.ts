@@ -13,7 +13,7 @@ export interface InvocationContext {
 /**
  * Storage namespace for the invoking user.
  *
- * Only a salted one-way hash is ever persisted, so the app stores no Atlassian
+ * Only a one-way hash, salted with the site ID, is persisted, so the app stores no Atlassian
  * account IDs. The identity comes from the platform context and never from the
  * payload. Forge separately isolates storage per installation.
  */

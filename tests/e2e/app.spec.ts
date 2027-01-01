@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { AxeBuilder } from '@axe-core/playwright';
@@ -17,7 +18,7 @@ async function download(page: Page, app: FrameLocator) {
       data,
     ]),
   );
-  return { name: file.suggestedFilename(), files };
+  return { name: file.suggestedFilename(), files, location: await file.path() };
 }
 
 async function expectAccessible(page: Page) {
@@ -39,7 +40,7 @@ test('creates, downloads and records a verifiable package', async ({ host, page 
   await create(app);
 
   await expect(app.getByRole('heading', { name: 'The package is complete' })).toBeVisible();
-  const { name, files } = await download(page, app);
+  const { name, files, location } = await download(page, app);
   expect(name).toMatch(/\.zip$/);
   const text = (path: string) => new TextDecoder().decode(files.get(path));
   for (const line of text('SHA256SUMS').trim().split('\n')) {
@@ -58,6 +59,12 @@ test('creates, downloads and records a verifiable package', async ({ host, page 
   }
   const shown = await app.locator('.checksum').innerText();
   expect(createHash('sha256').update(files.get('manifest.json')!).digest('hex')).toBe(shown.trim());
+  const verdict = execFileSync(
+    'node',
+    ['scripts/verify-package.mjs', location, '--manifest', shown.trim()],
+    { encoding: 'utf8' },
+  );
+  expect(verdict).toMatch(/^Intact: .*COMPLETE/);
   expect(host.workers).toBe(1);
 
   // The preparer, and only the preparer, learns exactly what was held back.

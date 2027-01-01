@@ -1,0 +1,71 @@
+name: Deploy
+# Deploys one commit to one Forge environment. It never changes the Marketplace
+# listing and never buys anything. See docs/release/runbook.md.
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Forge environment
+        type: choice
+        options: [staging, production]
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ inputs.environment }}
+
+jobs:
+  guard:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Production comes from main only
+        if: inputs.environment == 'production' && github.ref != 'refs/heads/main'
+        run: echo "::error::Run this workflow from main to deploy production." && exit 1
+
+  test:
+    needs: guard
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Holds the credentials. Production must also have required reviewers.
+    environment: ${{ inputs.environment }}
+    env:
+      FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
+      FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
+      EVIDLIX_APP_ID: ${{ vars.EVIDLIX_APP_ID }}
+      SITE: ${{ vars.FORGE_SITE }}
+      TARGET: ${{ inputs.environment }}
+    steps:
+      - name: Credentials are configured
+        run: |
+          for name in FORGE_EMAIL FORGE_API_TOKEN EVIDLIX_APP_ID; do
+            [ -n "${!name}" ] || { echo "::error::$name is not set for the $TARGET environment."; exit 1; }
+          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+      - run: npm ci
+      - run: npm run build
+      - run: npm install --global @forge/cli@16.2.0
+      - run: forge settings set usage-analytics false
+      - run: forge lint --non-interactive
+      - run: forge deploy --environment "$TARGET" --non-interactive
+      - name: Upgrade the test site
+        if: inputs.environment == 'staging' && vars.FORGE_SITE != ''
+        run: forge install --upgrade --environment staging --site "$SITE" --product jira --non-interactive
+      - name: Record the deployment
+        run: |
+          {
+            echo "Deployed \`$GITHUB_SHA\` to $TARGET"
+            echo '```'
+            forge deploy list --environment "$TARGET" | head -8
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
