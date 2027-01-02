@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { resolveEntitlement, type LicenseLike } from './billing/entitlement';
 import * as runs from './jobs/runs';
 import {
@@ -345,7 +346,19 @@ export function createService(deps: ServiceDeps) {
           if (await store.get(runPrefix(owner) + known)) break;
           await deps.wait(200 * tries);
         }
-        return permit(await readRun(owner, known), applied);
+        const existing = await readRun(owner, known);
+        const { title, scopeType, requested, content, restricted } = existing;
+        if (
+          !isDeepStrictEqual(request, { title, scopeType, requested, content, restricted }) ||
+          existing.state !== 'RUNNING' ||
+          existing.attempt !== 1
+        ) {
+          throw new EvidlixError(
+            'VALIDATION_FAILED',
+            'This request has already been used. Start a new export.',
+          );
+        }
+        return permit(existing, applied);
       }
       const run: StoredRun = {
         ...request,
@@ -502,7 +515,7 @@ export function createService(deps: ServiceDeps) {
       const owner = ownerKey(context);
       const runId = validate.recordId((payload as { runId?: unknown } | undefined)?.runId);
       const code = newReviewCode();
-      const key = reviewKey(reviewHash(code));
+      const key = reviewKey(reviewHash(code, context));
       const since = deps.now().getTime();
       const until = new Date(since + REVIEW_DAYS * 86_400_000).toISOString();
       let previous: string | null = null;
@@ -529,8 +542,8 @@ export function createService(deps: ServiceDeps) {
       return runs.visible(run);
     },
 
-    async getSharedRun(payload) {
-      const key = reviewKey(reviewHash(validate.reviewCode(payload)));
+    async getSharedRun(payload, context) {
+      const key = reviewKey(reviewHash(validate.reviewCode(payload), context));
       const link = await store.get<{ owner: string; runId: string; until: string }>(key);
       const run = link && (await store.get<StoredRun>(runPrefix(link.owner) + link.runId));
       // Unknown, expired and withdrawn codes look the same to the person asking.

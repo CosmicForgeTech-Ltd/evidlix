@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { zipSync } from 'fflate';
 import { describe, expect, it } from 'vitest';
 import { inlineDigester } from '../../static/app/src/export/digest';
 import { buildPackage } from '../../static/app/src/export/package';
@@ -113,6 +114,37 @@ describe('a clean export', () => {
         { encoding: 'utf8' },
       ).trim();
       execFileSync('sha256sum', ['-c', '--strict', 'SHA256SUMS'], { cwd: join(dir, out) });
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
+  });
+
+  it('checks the files against the separately confirmed manifest even if sums are replaced', async () => {
+    const { pkg, files, text } = await exportAll(new FakeJira(manyIssues(1)));
+    const path = 'summary.csv';
+    const changed = bytesOf('changed');
+    const hash = createHash('sha256').update(changed).digest('hex');
+    files.set(path, changed);
+    files.set(
+      'SHA256SUMS',
+      bytesOf(
+        text('SHA256SUMS').replace(/^[a-f0-9]{64} {2}summary[.]csv$/m, hash + '  summary.csv'),
+      ),
+    );
+    const zip = zipSync(
+      Object.fromEntries([...files].map(([key, data]) => ['evidlix-test/' + key, data])),
+    );
+    const dir = mkdtempSync(join(tmpdir(), 'evidlix-'));
+    try {
+      const file = join(dir, 'changed.zip');
+      writeFileSync(file, zip);
+      expect(() =>
+        execFileSync(
+          'node',
+          ['scripts/verify-package.mjs', file, '--manifest', pkg.manifestSha256],
+          { stdio: 'pipe' },
+        ),
+      ).toThrow(/summary.csv/);
     } finally {
       rmSync(dir, { recursive: true });
     }
@@ -230,7 +262,9 @@ describe('restricted content', () => {
     ]);
     const { everything, pkg, manifest } = await exportAll(fake);
     expect(everything()).not.toContain('UNSURE');
-    expect(everything()).toContain('KNOWN');
+    expect(everything()).not.toContain('KNOWN');
+    fake.issues[0].comments!.shift();
+    expect((await exportAll(fake)).everything()).toContain('KNOWN');
     expect(reasons(manifest.items)).toContain('RESTRICTION_UNCERTAIN');
     expect(pkg.state).toBe('PARTIAL');
   });
@@ -350,6 +384,15 @@ describe('which files a restricted comment brings', () => {
       81: null,
       82: 'RESTRICTED_FILE',
     });
+  });
+
+  it('keeps unresolved restricted media private even beside a public reference', async () => {
+    expect(
+      await outcome([
+        { id: '1', body: media({ id: 'p' }), renderedBody: renderedFile('81', 'p') },
+        { id: '2', ...secret, body: media({ id: 'unknown' }) },
+      ]),
+    ).toEqual({ 81: 'RESTRICTION_UNCERTAIN', 82: 'RESTRICTION_UNCERTAIN' });
   });
 
   it('lets the restriction win when two comments show the same file', async () => {
@@ -487,6 +530,46 @@ describe('access that changes without changing the time of the last update', () 
       await buildPackage(run.plan, run.issues, inlineDigester, NOW),
     );
     expect(everything()).not.toMatch(gone);
+  });
+
+  it('rechecks omitted files and issues before releasing the internal report', async () => {
+    const { fake, one } = await setup();
+    const { run } = await prepare(fake, { excludedIssues: ['1002'], excludedFiles: ['5'] });
+    await run.run();
+    await run.recheckCollected();
+    expect(await run.confirmReport()).toBe(true);
+    one.files![0].contentDenied = true;
+    expect(await run.confirmReport()).toBe(false);
+    one.files![0].contentDenied = false;
+    fake.issues[1].onlyFor = ['other'];
+    expect(await run.confirmReport()).toBe(false);
+  });
+
+  it('retains a file denial across a simultaneous sign-out', async () => {
+    const { run, one, fake } = await setup();
+    await run.run();
+    one.files![0].contentDenied = true;
+    fake.fault = (call) => (call.path.endsWith('/attachment/6') ? { status: 401 } : undefined);
+    await expect(run.confirm()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+    fake.fault = null;
+    expect(await run.confirm()).toBe(false);
+  });
+
+  it('never authorizes an old archive after a partially failed access check', async () => {
+    const { fake, run, one } = await setup();
+    await run.run();
+    one.onlyFor = ['someone-else'];
+    fake.fault = (call) => (call.path.endsWith('/attachment/6') ? { status: 401 } : undefined);
+    await expect(run.confirm()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+    fake.fault = null;
+    expect(await run.confirm()).toBe(false);
+  });
+
+  it('detects an added internal reference even if issue timestamps do not change', async () => {
+    const { run, one } = await setup();
+    await run.run();
+    one.comments!.push({ id: '3', jsdPublic: false, body: doc('now-private.txt') });
+    expect(await run.confirm()).toBe(false);
   });
 
   it('fails instead of guessing when a check cannot be completed', async () => {

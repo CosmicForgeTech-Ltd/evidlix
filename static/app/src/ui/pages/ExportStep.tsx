@@ -241,13 +241,18 @@ function Result({
               </li>
             ))}
           </ul>
-          <p>
-            <Button {...button('report')}>Download the internal report</Button>
-          </p>
-          <p className="hint">
-            It names every item that was left out. Keep it in your team: it is not part of the
-            package.
-          </p>
+          {pkg.state !== 'FAILED' && (
+            <>
+              {' '}
+              <p>
+                <Button {...button('report')}>Download the internal report</Button>
+              </p>
+              <p className="hint">
+                It names every item that was left out. Keep it in your team: it is not part of the
+                package.
+              </p>
+            </>
+          )}
         </section>
       )}
       <div className="actions">

@@ -16,8 +16,8 @@ const service = createService({
     };
     return body.permissions?.ADMINISTER?.havePermission === true;
   },
-  // Lets testers exercise plan states; ignored in production by the resolver.
-  licenseOverride: () => process.env.LICENSE_OVERRIDE,
+  // Deployed apps always follow the Forge invocation licence.
+  licenseOverride: () => undefined,
   // Stops exports and downloads without a code change; applies at the next deployment.
   exportsPaused: () => process.env.EVIDLIX_PAUSE_EXPORTS === 'true',
   now: () => new Date(),

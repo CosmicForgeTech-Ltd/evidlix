@@ -137,7 +137,7 @@ export function mediaReferences(comment: Pick<RawComment, 'body' | 'renderedBody
  * comment, so exporting the attachment list as is would leak them. Whatever a
  * restricted comment certainly refers to is restricted, even if a public
  * comment shows it too. If a restricted comment might refer to a file, that
- * file is withheld unless a public comment shows it.
+ * file is withheld even if a public comment shows it.
  */
 export function restrictedFiles(
   files: readonly FileMeta[],
@@ -145,7 +145,6 @@ export function restrictedFiles(
 ): Map<string, Reason> {
   const restrictions = commentRestrictions(comments);
   const restricted = new Set<string>();
-  const shown = new Set<string>();
   const names = new Set<string>();
   const texts: string[] = [];
   let anyFile = false;
@@ -153,7 +152,6 @@ export function restrictedFiles(
   for (const comment of comments) {
     const refs = mediaReferences(comment);
     if (restrictions.get(comment.id) === null) {
-      refs.ids.forEach((id) => shown.add(id));
       continue;
     }
     refs.ids.forEach((id) => restricted.add(id));
@@ -167,7 +165,7 @@ export function restrictedFiles(
   for (const file of files) {
     const name = file.filename.toLowerCase();
     if (restricted.has(file.id) || names.has(file.filename)) result.set(file.id, 'RESTRICTED_FILE');
-    else if (!shown.has(file.id) && (anyFile || texts.some((text) => text.includes(name)))) {
+    else if (anyFile || texts.some((text) => text.includes(name))) {
       result.set(file.id, 'RESTRICTION_UNCERTAIN');
     }
   }

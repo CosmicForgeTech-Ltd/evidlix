@@ -2,8 +2,14 @@ name: Deploy
 # Deploys one commit to one Forge environment. It never changes the Marketplace
 # listing and never buys anything. See docs/release/runbook.md.
 on:
+  push:
+    branches: [staging]
   workflow_dispatch:
     inputs:
+      revision:
+        description: Full approved commit SHA
+        type: string
+        required: true
       environment:
         description: Forge environment
         type: choice
@@ -14,16 +20,20 @@ permissions:
   contents: read
 
 concurrency:
-  group: deploy-${{ inputs.environment }}
+  group: deploy-${{ inputs.environment || 'staging' }}
 
 jobs:
   guard:
+    if: >-
+      github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'release(staging): verify and upgrade Evidlix'
     runs-on: ubuntu-24.04
     steps:
       - name: Staging comes from staging, production from main
         env:
+          REVISION: ${{ inputs.revision || github.sha }}
           EXPECTED: ${{ inputs.environment == 'production' && 'main' || 'staging' }}
         run: |
+          [ "$GITHUB_SHA" = "$REVISION" ] || { echo "::error::Revision changed."; exit 1; }
           [ "$GITHUB_REF" = "refs/heads/$EXPECTED" ] && exit 0
           echo "::error::Run this workflow from $EXPECTED."
           exit 1
@@ -37,19 +47,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # Holds the credentials. Production must also have required reviewers.
-    environment: ${{ inputs.environment }}
+    environment: ${{ inputs.environment || 'staging' }}
     env:
-      FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
-      FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
       EVIDLIX_APP_ID: ${{ vars.EVIDLIX_APP_ID }}
       SITE: ${{ vars.FORGE_SITE }}
-      TARGET: ${{ inputs.environment }}
+      TARGET: ${{ inputs.environment || 'staging' }}
     steps:
-      - name: Credentials are configured
+      - name: Validate destination
         run: |
-          for name in FORGE_EMAIL FORGE_API_TOKEN EVIDLIX_APP_ID; do
-            [ -n "${!name}" ] || { echo "::error::$name is not set for the $TARGET environment."; exit 1; }
-          done
+          [[ "$EVIDLIX_APP_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
+          echo "::add-mask::$EVIDLIX_APP_ID"
+          if [[ "$TARGET" == staging ]]; then
+            [[ "$SITE" =~ ^[a-z0-9-]+[.]atlassian[.]net$ ]]
+            echo "::add-mask::$SITE"
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -68,21 +79,35 @@ jobs:
           exit 1
       - run: npm install --global @forge/cli@16.2.0
       - run: forge settings set usage-analytics false
-      - run: forge lint --non-interactive
-      - run: forge deploy --environment "$TARGET" --non-interactive
-      - name: Upgrade the test site
-        if: inputs.environment == 'staging' && vars.FORGE_SITE != ''
-        run: forge install --upgrade --environment staging --site "$SITE" --product jira --non-interactive
-      - name: Record the deployment and check that Forge lists it
+      - name: Deploy tested revision and verify existing installation
         env:
+          FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
+          FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
           BUILD: ${{ needs.test.outputs.build }}
+        shell: bash
         run: |
-          forge deploy list --environment "$TARGET" > deployments.txt
-          [ -s deployments.txt ] || { echo "::error::Forge lists no deployment."; exit 1; }
-          {
-            echo "Deployed \`$GITHUB_SHA\` (build \`$BUILD\`) to $TARGET"
-            echo '```'
-            head -8 deployments.txt
-            echo '```'
-            echo 'Now run the smoke test in docs/release/runbook.md.'
-          } >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          test -n "$FORGE_EMAIL" && test -n "$FORGE_API_TOKEN" || exit 1
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code HEAD
+          forge lint --non-interactive
+          installation() {
+            forge install list -e staging --json --non-interactive |
+              jq -er --arg site "$SITE" '[.[] | select(.site == $site and (.product | ascii_downcase | contains("jira")))] | select(length == 1) | .[0] | select(.id != null)'
+          }
+          if [[ "$TARGET" == staging ]]; then
+            original=$(installation | jq -er .id)
+          fi
+          since=$(date -u +%FT%TZ)
+          forge deploy --environment "$TARGET" --non-interactive
+          if [[ "$TARGET" == staging ]]; then
+            if ! installation | jq -e '.status == "Up-to-date"' >/dev/null; then
+              forge install --upgrade --environment staging --site "$SITE" --product jira --non-interactive
+            fi
+            installation | jq -e --arg id "$original" '.id == $id and .status == "Up-to-date"' >/dev/null
+            echo "Existing Jira installation is current and its ID is unchanged." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          forge deploy list -e "$TARGET" --since "$since" --json --non-interactive |
+            jq -e 'length > 0 and .[0].status == "Success"' >/dev/null
+          echo "Deployed $GITHUB_SHA (UI build $BUILD) to $TARGET. Live smoke test required." >> "$GITHUB_STEP_SUMMARY"
+          forge eligibility --environment "$TARGET" --non-interactive

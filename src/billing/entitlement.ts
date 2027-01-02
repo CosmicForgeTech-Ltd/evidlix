@@ -21,11 +21,10 @@ export function resolveEntitlement(
   override: string | undefined,
   now: Date = new Date(),
 ): Entitlement {
-  const production =
-    environmentType === undefined || environmentType.toUpperCase() === 'PRODUCTION';
+  const environment = environmentType?.toUpperCase();
   let state: PlanState;
 
-  if (!production && override) {
+  if (!license && (environment === 'DEVELOPMENT' || environment === 'STAGING') && override) {
     state = overrideState(override);
   } else if (license) {
     if (license.active === true) {
@@ -37,7 +36,7 @@ export function resolveEntitlement(
       state = ended ? 'expired' : 'unlicensed';
     }
   } else {
-    state = production ? 'unlicensed' : 'development';
+    state = environment === 'DEVELOPMENT' ? 'development' : 'unlicensed';
   }
 
   const full = state === 'active' || state === 'evaluation' || state === 'development';

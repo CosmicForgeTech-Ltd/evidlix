@@ -6,20 +6,17 @@ These need the company's Atlassian and GitHub administrators.
 
 1. Create an Atlassian account with a company email address and two-step verification. In the developer console, create a Developer Space for the company and add a second admin. The first admin also becomes its billing admin. Get approval before adding a payment method.
 2. Create an API token **with scopes** for the app **Forge** at `id.atlassian.com/manage-profile/security/api-tokens`. Install the CLI with `npm install -g @forge/cli@16.2.0` and run `forge login`.
-3. In a copy of this repository run `forge register evidlix` once and choose the company's Developer Space. Do not use `--personal`. Store the UUID it writes to `manifest.yml` somewhere safe, then run `git restore manifest.yml`. Do not commit the ID. Registering again creates a different app.
-4. In GitHub, create the environments `staging` and `production`. Each needs the secrets `FORGE_EMAIL` and `FORGE_API_TOKEN` and the variable `EVIDLIX_APP_ID`. Staging also needs `FORGE_SITE`, a test site without real data. Add required reviewers to `production` and limit it to `main`.
+3. Registration and the trial installation are complete. Never register again. Recover the existing ID from the company Developer Space if necessary. Registration and first-install workflows have been retired.
+4. Keep separate GitHub environments. Both require the existing application UUID in `EVIDLIX_APP_ID` and environment secrets `FORGE_EMAIL` and `FORGE_API_TOKEN`. Staging requires the test host in `FORGE_SITE`. Require independent reviewers for production, prevent self-review and limit deployments to main.
 5. Protect `main`: pull request, CI passing, no force push. Protect `staging` against force push. Turn on secret scanning with push protection, Dependabot alerts and private vulnerability reporting. Keep the default setting that workflows from forks need approval and get no secrets.
 
 ## Release to staging
 
-GitHub offers the **Deploy** workflow only once it is on `main`. Until the first release, deploy from a computer:
+For an intentional staging release, push the reviewed staging tip with the exact single-line commit message `release(staging): verify and upgrade Evidlix`. Other pushes run CI only. Never rerun an obsolete deploy. After the workflow is on main, manual dispatch also supports staging with the exact SHA. Check the branch tip immediately before release.
 
-1. Push to `staging` and wait for CI. Check out that commit with no local changes.
-2. Set `EVIDLIX_APP_ID`, then run `npm ci`, `npm run build`, `forge lint` and `forge deploy --environment staging`.
-3. The first time, install it on a demo site, which Atlassian provides with sample data: `forge install --demo-site --environment staging --product jira --license trial`. Afterwards, upgrade with `forge install --upgrade`.
-4. Work through [acceptance](acceptance.md) and record the result there.
+Deploy repeats CI, compares the UI build digest, checks the Git revision and runs native Forge lint. It requires one existing Jira installation on the configured staging site. Forge delivers compatible updates automatically. If stale, use only an upgrade. Require unchanged installation ID, current status and a successful deployment in the release window. Inspect the eligibility result itself. A successful CLI exit alone does not establish eligibility. If verification fails, check deployment and installation state before retrying.
 
-After the first release, run **Deploy** from `staging` with environment `staging` instead of step 2.
+Review codes issued before site binding was introduced must be reissued. Revoke the old share using History. No package data is migrated.
 
 ### Smoke test
 
@@ -37,9 +34,9 @@ If a step fails, roll back.
 
 Only with written approval from the release owner, after acceptance has passed.
 
-1. Update `package.json` and `src/shared/version.ts` and write release notes.
+1. Finalize the version, lockfile and release notes on staging before acceptance. Requalify any change.
 2. Merge `staging` into `main` through a reviewed pull request.
-3. Run **Deploy** from `main` with environment `production`. It tests again, and refuses a build that differs from the tested one. A reviewer must approve it.
+3. Run **Deploy** from `main` with environment `production` and the full approved main SHA. Compare its tree to the accepted staging tree before approval. It tests again, and refuses a build that differs from the tested one. A reviewer must approve it.
 4. Install from the listing on a test site. Make one small handover and verify it.
 5. Tag the commit and record it in [evidence](evidence.md).
 

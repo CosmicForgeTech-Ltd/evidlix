@@ -281,6 +281,7 @@ export function useExport() {
     const known = permit.current;
     if (status.step !== 'ready' || status.checking !== null || !current || !known) return;
     const { pkg } = status;
+    if (pkg.state === 'FAILED') return;
     const update = (change: Partial<Extract<ExportStatus, { step: 'ready' }>>) =>
       setStatus((now) => (now.step === 'ready' && now.pkg === pkg ? { ...now, ...change } : now));
     const { signal } = (controller.current = new AbortController());
@@ -288,17 +289,25 @@ export function useExport() {
     try {
       await register(pkg);
       if (!(await current.confirm(signal))) return withdraw(CHANGED, pkg);
-      if (pkg.state !== 'FAILED') {
-        const reference: PackageReference = {
-          runId: known.runId,
-          attempt: known.attempt,
-          manifestSha256: pkg.manifestSha256,
-        };
-        await call('authorizeDownload', {
-          ...reference,
-          part: target === 'report' ? null : target + 1,
+      if (target === 'report' && !(await current.confirmReport(signal))) {
+        update({
+          checking: null,
+          error: new EvidlixError(
+            'FORBIDDEN',
+            'Access to an omitted item could not be confirmed. Start a new handover to refresh the internal report.',
+          ),
         });
+        return;
       }
+      const reference: PackageReference = {
+        runId: known.runId,
+        attempt: known.attempt,
+        manifestSha256: pkg.manifestSha256,
+      };
+      await call('authorizeDownload', {
+        ...reference,
+        part: target === 'report' ? null : target + 1,
+      });
       // The view may have been left while the checks were running.
       if (run.current !== current || signal.aborted) return;
       if (target === 'report') save(pkg.internalReport, 'evidlix-internal-report.csv');

@@ -554,6 +554,18 @@ describe('deleting data', () => {
 
 describe('review records', () => {
   const bob = ctx('bob');
+  it('binds a code to the site even if storage is shared', async () => {
+    const permit = await finished();
+    const link = await ok<{ code: string }>('shareRun', permit);
+    expect(await code('getSharedRun', link, ctx('bob', { cloudId: 'other' }))).toBe('FORBIDDEN');
+  });
+
+  it('rejects a conflicting start request replay', async () => {
+    const request = { ...run };
+    await ok('startRun', request);
+    expect(await code('startRun', { ...request, title: 'Different' })).toBe('VALIDATION_FAILED');
+  });
+
   it('show one export to a person with its code, and nothing else', async () => {
     const permit = await finished();
     await finished({ title: 'OTHER' });
@@ -714,6 +726,9 @@ describe('licensing', () => {
     [undefined, 'PRODUCTION', undefined, 'unlicensed'],
     [undefined, undefined, undefined, 'unlicensed'],
     [undefined, 'PRODUCTION', 'active', 'unlicensed'],
+    [undefined, 'STAGING', undefined, 'unlicensed'],
+    [undefined, 'UNKNOWN', 'active', 'unlicensed'],
+    [{ active: false }, 'STAGING', 'active', 'unlicensed'],
     [undefined, 'DEVELOPMENT', undefined, 'development'],
     [undefined, 'STAGING', 'expired', 'expired'],
     [undefined, 'STAGING', 'trial', 'evaluation'],

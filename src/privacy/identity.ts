@@ -35,5 +35,7 @@ export function randomId(): string {
 
 /** Review codes are secrets, so only their hash is stored. */
 export const newReviewCode = () => randomBytes(16).toString('hex');
-export const reviewHash = (code: string) =>
-  createHash('sha256').update(`evidlix-review\n${code}`).digest('hex');
+export const reviewHash = (code: string, context: InvocationContext) =>
+  createHash('sha256')
+    .update(`evidlix-review\n${context.cloudId ?? context.installContext}\n${code}`)
+    .digest('hex');

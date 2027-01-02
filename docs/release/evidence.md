@@ -2,9 +2,9 @@
 
 Add one row per release candidate. CI run pages hold the logs and the build checksum.
 
-| Date | Commit | CI run | Forge environment and version | Live acceptance | Approved by |
-| ---- | ------ | ------ | ----------------------------- | --------------- | ----------- |
-|      |        |        | not deployed                  | not run         |             |
+| Date       | Commit                                     | CI run                                                                        | Forge environment and version                                                                                       | Live acceptance | Approved by |
+| ---------- | ------------------------------------------ | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | --------------- | ----------- |
+| 2027-01-02 | `b844a3191731fd88c2a2324ecafb4a190ce56e33` | [CI](https://github.com/CosmicForgeTech-Ltd/evidlix/actions/runs/53277239925) | [Staging install](https://github.com/CosmicForgeTech-Ltd/evidlix/actions/runs/53277239977), 2.0.0 reported by owner | pending         | none        |
 
 ## Measured limits
 

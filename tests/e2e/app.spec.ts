@@ -285,6 +285,31 @@ test('checks plan, rules, person and backend before a download', async ({ host, 
   await download(page, app);
 });
 
+test('blocks a report if access to an excluded work item was revoked', async ({ host, page }) => {
+  const app = await host.open();
+  await toReview(app);
+  await app.getByLabel('Include DEMO-6').uncheck();
+  await create(app);
+  const report = app.getByRole('button', { name: 'Download the internal report' });
+  await expect(report).toBeVisible();
+  host.jira.issues.find((issue) => issue.key === 'DEMO-6')!.onlyFor = ['other'];
+  await expectNoDownload(page, async () => {
+    await report.click();
+    await expect(app.getByText(/Access to an omitted item/)).toBeVisible();
+  });
+});
+
+test('offers no download when every issue is lost before packaging', async ({ host }) => {
+  const app = await host.open();
+  await toReview(app);
+  host.jira.issues.forEach((issue) => {
+    issue.onlyFor = ['other'];
+  });
+  await create(app);
+  await expect(app.getByRole('heading', { name: 'No work item could be included' })).toBeVisible();
+  await expect(app.getByRole('button', { name: /^Download/ })).toHaveCount(0);
+});
+
 test('checks again for every part and for the internal report', async ({ host, page }) => {
   // Without a subscription, five files of 5 MB do not fit into one part.
   host.environment = 'PRODUCTION';

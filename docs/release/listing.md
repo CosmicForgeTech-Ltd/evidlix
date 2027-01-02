@@ -18,9 +18,9 @@ Not submitted. Check the limits and asset sizes again before submission. Price, 
 
 Evidlix prepares client and audit handovers from Jira Cloud. Pick work items with a filter, JQL or keys. Choose the exact fields, comments and files. Review the list, exclude what should stay inside, and download a ZIP file.
 
-Access is checked again before every download. Packages are built in your browser. Evidlix does not send or store your work items. It reads Jira with your own permissions and cannot change anything.
+Access is checked again before every download. Packages are built in your browser. Forge stores presets and export records, including titles and saved queries. Work item bodies and attachments stay in the browser during packaging. It reads Jira with your own permissions and cannot change anything.
 
-Each handover holds up to 2,000 work items. Worklogs, linked work items, change history and PDF output are not included. Evidlix is not a backup tool.
+Review the limits shown under Plan and data before exporting. Your browser and Jira may limit large exports. Worklogs, linked work items, change history and PDF output are not included. Evidlix is not a backup tool.
 
 ## Assets
 

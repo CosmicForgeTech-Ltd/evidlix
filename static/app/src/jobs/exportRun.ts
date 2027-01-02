@@ -61,6 +61,8 @@ export class ExportRun {
   /** Replaced when the backend grants other limits for the next attempt. */
   plan: ExportPlan;
   readonly issues: IssueRecord[];
+  // Any mutation during a failed check must also invalidate the original ZIP on retry.
+  private invalidated = false;
   private readonly reviewed: Map<string, FileMeta[]>;
 
   constructor(
@@ -111,7 +113,10 @@ export class ExportRun {
     for (;;) {
       await this.loadContent(signal);
       await this.loadFiles(signal);
-      if ((await this.verify(signal)) === 0) return;
+      if ((await this.verify(signal)) === 0) {
+        this.invalidated = false;
+        return;
+      }
     }
   }
 
@@ -343,7 +348,11 @@ export class ExportRun {
       signal,
     );
     await this.verifyComments(
-      included.filter((issue) => issue.state === 'done' && issue.commentMarks.size > 0),
+      included.filter(
+        (issue) =>
+          issue.state === 'done' &&
+          (issue.commentMarks.size > 0 || issue.files.some((file) => file.state === 'done')),
+      ),
       signal,
     );
     return included.filter((issue) => issue.state === 'pending').length;
@@ -362,8 +371,11 @@ export class ExportRun {
       },
       signal,
     );
-    const doubtful = issues.filter((issue) =>
-      [...issue.commentMarks].some(([id, mark]) => current.get(id) !== mark),
+    // A newly added restricted reference cannot be found by looking up old IDs.
+    const doubtful = issues.filter(
+      (issue) =>
+        issue.files.some((file) => file.state === 'done') ||
+        [...issue.commentMarks].some(([id, mark]) => current.get(id) !== mark),
     );
     // Ask the way they were first read before concluding that something changed.
     await pool(
@@ -372,10 +384,15 @@ export class ExportRun {
       async (issue) => {
         let comments: RawComment[];
         try {
-          comments = await this.jira.comments(issue.id, false, signal);
+          comments = await this.jira.comments(issue.id, issue.files.length > 0, signal);
         } catch (error) {
           if (isSystemic(error)) throw error;
           return stale(issue);
+        }
+        const held = issue.files.filter((file) => file.state === 'done');
+        if (held.length && !this.plan.restricted.attachments) {
+          const denied = restrictedFiles(issue.files, comments);
+          if (held.some((file) => denied.has(file.id))) return stale(issue);
         }
         const same =
           comments.length === issue.commentMarks.size &&
@@ -392,21 +409,55 @@ export class ExportRun {
    * or reads it again. Errors are passed on, and then nothing may be handed over.
    */
   async confirm(signal?: AbortSignal): Promise<boolean> {
+    if (this.invalidated) return false;
     const before = this.issues.filter((issue) => issue.state === 'done').length;
-    await this.verify(signal);
-    let revoked = 0;
+    try {
+      await this.verify(signal);
+
+      await pool(
+        this.activeFiles().filter((file) => file.state === 'done'),
+        CHECK_CONCURRENCY,
+        async (file) => {
+          if (await this.jira.canReadFile(file.id, signal)) return;
+          this.invalidated = true;
+          withhold(file, 'ACCESS_REVOKED');
+        },
+        signal,
+      );
+    } finally {
+      if (this.issues.filter((issue) => issue.state === 'done').length !== before)
+        this.invalidated = true;
+    }
+    return !this.invalidated;
+  }
+
+  /** Reports also identify items which were omitted from the client ZIP. */
+  async confirmReport(signal?: AbortSignal): Promise<boolean> {
+    const omitted = this.issues.filter((issue) => issue.state !== 'done');
+    for (const batch of chunk(omitted, BULK_SIZE)) {
+      const result = await this.jira.bulkFetch(
+        batch.map((issue) => issue.id),
+        ['updated'],
+        signal,
+      );
+      if (
+        result.unreadable.size ||
+        batch.some(
+          (issue) => !result.issues.some((now) => now.id === issue.id && now.key === issue.key),
+        )
+      )
+        return false;
+    }
+    let allowed = true;
     await pool(
-      this.activeFiles().filter((file) => file.state === 'done'),
+      this.activeFiles().filter((file) => file.state !== 'done'),
       CHECK_CONCURRENCY,
       async (file) => {
-        if (await this.jira.canReadFile(file.id, signal)) return;
-        withhold(file, 'ACCESS_REVOKED');
-        revoked += 1;
+        if (!(await this.jira.canReadFile(file.id, signal))) allowed = false;
       },
       signal,
     );
-    const after = this.issues.filter((issue) => issue.state === 'done').length;
-    return after === before && revoked === 0;
+    return allowed;
   }
 
   /**
@@ -414,7 +465,9 @@ export class ExportRun {
    * changed meanwhile drop back to unprocessed and are reported as such.
    */
   async recheckCollected(signal?: AbortSignal): Promise<void> {
+    this.invalidated = false;
     await this.confirm(signal);
+    this.invalidated = false;
   }
 
   private activeFiles() {
