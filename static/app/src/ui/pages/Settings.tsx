@@ -1,12 +1,19 @@
 import { useEffect, useState } from 'react';
 import type { EvidlixError } from '../../../../../src/shared/errors';
-import type { Bootstrap, Entitlement, PurgeResult } from '../../../../../src/shared/types';
+import type {
+  Bootstrap,
+  Entitlement,
+  PurgeResult,
+  RunState,
+  UsageReport,
+} from '../../../../../src/shared/types';
 import { asError, call, createJira } from '../../adapter/bridge';
 import type { JiraField } from '../../domain/model';
 import { bytes } from '../../export/documents';
 import {
   Button,
   Checkbox,
+  count,
   Dialog,
   ErrorMessage,
   Heading,
@@ -93,19 +100,25 @@ export function PlanAndData({
       <section>
         <h2>What Evidlix stores</h2>
         <p>
-          Your presets and the totals of your exports, for up to {policy.historyRetentionDays} days
-          for exports and a year for unused presets. They stay in Atlassian’s storage for this site.
+          Your presets, and for each export its title, totals, settings, checksums and download
+          times. Exports are kept for up to {policy.historyRetentionDays} days after their last
+          change and presets for a year after you last saved them. They stay in Atlassian’s storage
+          for this site.
         </p>
         <p>
           Work items, comments, files and packages exist only in your browser. Evidlix sends nothing
-          to CosmicForge or anyone else.
+          to CosmicForge or anyone else. Atlassian can keep deleted data in backups for a limited
+          time.
         </p>
         {done && <Message tone="success" title="Your presets and history were deleted" alert />}
         <Button onClick={() => setAsking(true)}>Delete my presets and history</Button>
       </section>
       {asking && (
         <Dialog title="Delete your presets and history?" onClose={() => setAsking(false)}>
-          <p>This cannot be undone. Packages you already downloaded are not affected.</p>
+          <p>
+            This cannot be undone. An export that is still open ends, and review codes stop working.
+            Packages you already downloaded are not affected.
+          </p>
           {error && <ErrorMessage error={error} title="Not everything was deleted" />}
           <div className="actions">
             <Button variant="danger" busy={busy} onClick={() => void erase()}>
@@ -253,16 +266,89 @@ export function AdminPage({ boot, onPurged }: { boot: Bootstrap; onPurged: () =>
           </Button>
         </div>
       </form>
+      <Usage />
       <section>
         <h2>Delete all Evidlix data</h2>
         <p>
-          Removes these rules and everyone’s presets and history from this site. Uninstalling the
-          app also removes its data.
+          Removes these rules and everyone’s presets, history and review codes from this site, and
+          ends exports that are still open. After you uninstall the app, Atlassian deletes its data
+          when its own retention period ends.
         </p>
         <Button onClick={() => setPurging(true)}>Delete all data</Button>
       </section>
       {purging && <PurgeDialog onClose={() => setPurging(false)} onPurged={onPurged} />}
     </main>
+  );
+}
+
+const STATE_LABELS: [RunState, string][] = [
+  ['COMPLETE', 'Complete'],
+  ['PARTIAL', 'Partial'],
+  ['FAILED', 'Failed'],
+  ['INVALIDATED', 'Withdrawn'],
+  ['CANCELLED', 'Stopped'],
+  ['EXPIRED', 'Not finished'],
+  ['PAUSED', 'Paused'],
+  ['RUNNING', 'In progress'],
+];
+
+/** What administrators need to judge load and trouble, without naming anybody. */
+function Usage() {
+  const [report, setReport] = useState<UsageReport | null>(null);
+  const [error, setError] = useState<EvidlixError | null>(null);
+  useEffect(() => {
+    let active = true;
+    call('getUsage').then(
+      (found) => active && setReport(found),
+      (reason: unknown) => active && setError(asError(reason)),
+    );
+    return () => {
+      active = false;
+    };
+  }, []);
+  const { throttled = 0, retries = 0, outages = 0 } = report?.diagnostics ?? {};
+  return (
+    <section>
+      <h2>Use on this site</h2>
+      {error && <ErrorMessage error={error} title="Usage could not be loaded" />}
+      {!report && !error && <Loading label="Loading usage" />}
+      {report?.runs === 0 && <p className="empty">Nobody has exported anything yet.</p>}
+      {report && report.runs > 0 && (
+        <>
+          <dl className="facts">
+            <dt>Exports</dt>
+            <dd>
+              {number(report.runs)}
+              {report.truncated && ' or more'}
+              {report.from && ` since ${when(report.from)}`}
+            </dd>
+            <dt>Results</dt>
+            <dd>
+              {STATE_LABELS.filter(([state]) => report.byState[state])
+                .map(([state, label]) => `${label}: ${number(report.byState[state] ?? 0)}`)
+                .join(', ')}
+            </dd>
+            <dt>Packages made</dt>
+            <dd>
+              {number(report.packages)}, downloaded {count(report.downloads, 'time')}
+            </dd>
+            <dt>Files exported</dt>
+            <dd>{bytes(report.bytes)}</dd>
+            <dt>Jira asked to slow down</dt>
+            <dd>{count(throttled, 'time')}</dd>
+            <dt>Requests repeated</dt>
+            <dd>{number(retries)}</dd>
+            <dt>Jira did not respond</dt>
+            <dd>{count(outages, 'time')}</dd>
+            <dt>Saved presets</dt>
+            <dd>{number(report.presets)}</dd>
+          </dl>
+          <p className="hint">
+            Covers the last {count(report.retentionDays, 'day')}. People are not shown, only totals.
+          </p>
+        </>
+      )}
+    </section>
   );
 }
 

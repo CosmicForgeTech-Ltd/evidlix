@@ -142,7 +142,7 @@ export function Wizard({
   };
 
   const startOver = () => {
-    void job.reset();
+    job.reset();
     setDraft(newDraft({ ...launch, jql: '', issueKeys: [] }, boot));
     setPreview(null);
     setContent(null);
@@ -209,7 +209,7 @@ export function Wizard({
         <ExportStep
           job={job}
           onBack={() => {
-            void job.reset();
+            job.reset();
             go(2);
           }}
           onNew={startOver}

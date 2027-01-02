@@ -1,3 +1,4 @@
+import { EvidlixError } from '../../../../src/shared/errors';
 import type { RunCounts } from '../../../../src/shared/types';
 import { buildLedger, countLedger, finalState } from '../domain/ledger';
 import { compareKeys } from '../domain/keys';
@@ -12,7 +13,8 @@ import { digestBytes, type Digester } from './digest';
 import { indexPage, issuePage, page, STYLE, type PlacedFile } from './documents';
 import { csv, safeSegment, slug } from './escape';
 import { formatField } from './fields';
-import { buildZip, type ZipEntry } from './zip';
+import { verifyArchives } from './verify';
+import { buildZip, END_SIZE, entryOverhead, type ZipEntry } from './zip';
 
 export const MANIFEST_FORMAT = 'evidlix-manifest/1';
 
@@ -24,6 +26,7 @@ export interface PackagePart {
 export interface HandoverPackage {
   state: FinalState;
   counts: RunCounts;
+  largestFileBytes: number;
   ledger: LedgerItem[];
   parts: PackagePart[];
   manifestSha256: string;
@@ -32,163 +35,250 @@ export interface HandoverPackage {
   createdAt: number;
 }
 
-interface Written {
+interface Document {
   path: string;
   bytes: number;
   sha256: string;
+  entry: ZipEntry;
 }
 
-/** Turns collected work into ZIP files, an index, a manifest and checksums. */
+/**
+ * Turns collected work into ZIP files, an index, a manifest and checksums.
+ *
+ * Pages are rendered before anything is counted, because only rendering shows
+ * what cannot be reproduced. The state, counts, first page, spreadsheet,
+ * manifest and history are then all derived from that one final ledger.
+ */
 export async function buildPackage(
   plan: ExportPlan,
   records: readonly IssueRecord[],
   digester: Digester,
   now: Date,
 ): Promise<HandoverPackage> {
-  const ledger = buildLedger(plan, records);
-  const state = finalState(plan, ledger);
-  const counts = countLedger(ledger);
   const issues = records
     .filter((issue) => issue.state === 'done')
     .sort((a, b) => compareKeys(a.key, b.key));
   const issuePath = (issue: IssueRecord) => `issues/${safeSegment(issue.key)}.html`;
-  const { files, parts } = placeFiles(issues, plan.limits.partBytes);
-
-  const documents: ZipEntry[] = [];
-  const written: Written[] = [];
-  const write = async (path: string, text: string): Promise<Written> => {
-    const packed = await digester.text(text);
-    documents.push({
-      path,
-      data: packed.data,
-      crc32: packed.crc32,
-      size: packed.size,
-      storedSize: packed.data.length,
-      method: 'deflate',
-    });
-    const entry = { path, bytes: packed.size, sha256: packed.sha256 };
-    written.push(entry);
-    return entry;
-  };
-
+  const folder = `evidlix-${slug(plan.handover.title)}`;
   const styleHash = `sha256-${base64((await digestBytes(new TextEncoder().encode(STYLE))).sha256)}`;
   const finishedAt = now.toISOString();
 
-  await write(
-    'index.html',
-    page(
-      plan.handover.title,
-      indexPage({ plan, state, counts, ledger, issues, parts, finishedAt, issuePath }),
-      styleHash,
-    ),
-  );
+  const pack = async (path: string, text: string): Promise<Document> => {
+    const { data, crc32, size, sha256 } = await digester.text(text);
+    const entry: ZipEntry = {
+      path: `${folder}/${path}`,
+      data,
+      crc32,
+      size,
+      storedSize: data.length,
+      method: 'deflate',
+    };
+    return { path, bytes: size, sha256, entry };
+  };
 
+  const files = nameFiles(issues);
   const links: string[][] = [];
   const unsupported = new Set<string>();
+  const notReproduced: LedgerItem[] = [];
+  const pages: Document[] = [];
   for (const issue of issues) {
     const seen = new Set<string>();
     const body = issuePage(plan, issue, files.get(issue.id) ?? [], {
-      onLink: (url) => {
-        if (!seen.has(url)) links.push([issue.key, url]);
-        seen.add(url);
+      within: ({ type, id, name }) => {
+        let reported = false;
+        return {
+          onLink: (url) => {
+            if (!seen.has(url)) links.push([issue.key, url]);
+            seen.add(url);
+          },
+          onUnsupported: (what) => {
+            unsupported.add(what);
+            if (reported) return;
+            reported = true;
+            notReproduced.push({
+              type: 'content',
+              status: 'FAILED',
+              reason: 'CONTENT_NOT_REPRODUCED',
+              issueKey: issue.key,
+              id,
+              name: name ?? type,
+              size: null,
+            });
+          },
+        };
       },
-      onUnsupported: (type) => unsupported.add(type),
     });
-    await write(issuePath(issue), page(issue.key, body, styleHash));
+    pages.push(await pack(issuePath(issue), page(issue.key, body, styleHash)));
   }
 
-  await write('summary.csv', summaryCsv(plan, issues));
+  const ledger = buildLedger(plan, records, notReproduced);
+  const state = finalState(plan, ledger);
+  const counts = countLedger(ledger);
+
+  pages.push(await pack('summary.csv', summaryCsv(plan, issues, notReproduced)));
   if (links.length > 0) {
-    await write('links.csv', csv([['Work item', 'Link (not downloaded)'], ...links]));
+    pages.push(await pack('links.csv', csv([['Work item', 'Link (not downloaded)'], ...links])));
   }
 
-  const manifest = {
-    format: MANIFEST_FORMAT,
-    generator: { name: 'Evidlix', version: plan.appVersion },
-    run: { id: plan.runId, startedAt: plan.startedAt, finishedAt, state },
-    handover: plan.handover,
-    scope: {
-      type: plan.scopeType,
-      limitReached: plan.preview.limitReached,
-      warnings: plan.preview.warnings,
-    },
-    selection: {
-      fields: plan.fields.map(({ id, name }) => ({ id, name })),
-      comments: plan.content.includeComments,
-      attachments: plan.content.includeAttachments,
-      attachmentTypes: plan.content.attachmentExtensions,
-      maxFileBytes: Math.min(plan.content.maxFileBytes, plan.limits.maxFileBytes),
-      restrictedContentApproved: plan.restricted,
-    },
-    counts,
-    parts,
-    contentNotReproduced: [...unsupported].sort(),
-    items: manifestItems(ledger, files, issues, issuePath),
-    documents: [...written],
+  /** The documents that say how many parts there are, for a given distribution. */
+  const describe = async (parts: number): Promise<Document[]> => {
+    const index = await pack(
+      'index.html',
+      page(
+        plan.handover.title,
+        indexPage({ plan, state, counts, ledger, issues, parts, finishedAt, issuePath }),
+        styleHash,
+      ),
+    );
+    const documents = [index, ...pages];
+    const manifest = await pack(
+      'manifest.json',
+      `${JSON.stringify(
+        {
+          format: MANIFEST_FORMAT,
+          generator: { name: 'Evidlix', version: plan.appVersion },
+          run: { id: plan.runId, startedAt: plan.startedAt, finishedAt, state },
+          handover: plan.handover,
+          scope: {
+            type: plan.scopeType,
+            limitReached: plan.preview.limitReached,
+            warnings: plan.preview.warnings,
+          },
+          selection: {
+            fields: plan.fields.map(({ id, name }) => ({ id, name })),
+            comments: plan.content.includeComments,
+            attachments: plan.content.includeAttachments,
+            attachmentTypes: plan.content.attachmentExtensions,
+            maxFileBytes: Math.min(plan.content.maxFileBytes, plan.limits.maxFileBytes),
+            restrictedContentApproved: plan.restricted,
+          },
+          counts,
+          parts,
+          contentNotReproduced: [...unsupported].sort(),
+          items: manifestItems(ledger, files, issues, issuePath),
+          documents: documents.map(({ path, bytes, sha256 }) => ({ path, bytes, sha256 })),
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    const sums = [
+      ...[...documents, manifest].map((entry) => `${entry.sha256}  ${entry.path}`),
+      ...attachments.map((file) => `${file.sha256 ?? ''}  ${file.path}`),
+    ];
+    return [...documents, manifest, await pack('SHA256SUMS', `${sums.join('\n')}\n`)];
   };
-  const manifestEntry = await write('manifest.json', `${JSON.stringify(manifest, null, 2)}\n`);
 
   const attachments = [...files.values()].flat();
-  const sums = [
-    ...written.map((entry) => `${entry.sha256}  ${entry.path}`),
-    ...attachments.map((file) => `${file.sha256 ?? ''}  ${file.path}`),
-  ];
-  await write('SHA256SUMS', `${sums.join('\n')}\n`);
+  const entryOf = (file: PlacedFile): ZipEntry => ({
+    path: `${folder}/${file.path}`,
+    data: file.blob as Blob,
+    crc32: file.crc32,
+    size: file.size,
+    storedSize: file.size,
+    method: 'store',
+  });
 
-  const folder = `evidlix-${slug(plan.handover.title)}`;
+  // Files fill the space that the documents leave in the first part. Their
+  // size depends a little on the distribution itself, so check and repeat.
+  let documents: Document[] = [];
+  let parts = 1;
+  let reserved = pages.reduce((sum, { entry }) => sum + entryOverhead(entry), 0);
+  for (let round = 0; ; round += 1) {
+    parts = spread(attachments, entryOf, reserved, plan.limits.partBytes);
+    documents = await describe(parts);
+    const actual = documents.reduce((sum, { entry }) => sum + entryOverhead(entry), 0);
+    const first = attachments
+      .filter((file) => file.part === 1)
+      .reduce((sum, file) => sum + entryOverhead(entryOf(file)), actual + END_SIZE);
+    if (first <= plan.limits.partBytes) break;
+    if (round >= 3 || actual + END_SIZE > plan.limits.partBytes) throw tooLarge();
+    // A little extra room, so that one more digit somewhere cannot undo it.
+    reserved = actual + 1024;
+  }
+  if (parts > plan.limits.maxParts) throw tooLarge();
+
   const zips = Array.from({ length: parts }, (_, index): PackagePart => {
-    const entries: ZipEntry[] = attachments
-      .filter((file) => file.part === index + 1)
-      .map((file) => ({
-        path: file.path,
-        data: file.blob as Blob,
-        crc32: file.crc32,
-        size: file.size,
-        storedSize: file.size,
-        method: 'store',
-      }));
-    const all = index === 0 ? [...documents, ...entries] : entries;
+    const entries = attachments.filter((file) => file.part === index + 1).map(entryOf);
     return {
       name: parts > 1 ? `${folder}-part-${index + 1}-of-${parts}.zip` : `${folder}.zip`,
       blob: buildZip(
-        all.map((entry) => ({ ...entry, path: `${folder}/${entry.path}` })),
+        index === 0 ? [...documents.map(({ entry }) => entry), ...entries] : entries,
         now,
       ),
     };
   });
 
+  const expected = new Map(
+    [...documents, ...attachments.map((file) => ({ ...file, bytes: file.size }))].map(
+      ({ path, bytes, sha256 }) => [`${folder}/${path}`, { bytes, sha256: sha256 ?? '' }],
+    ),
+  );
+  if (expected.size !== documents.length + attachments.length) {
+    throw new Error('two package files have the same path');
+  }
+  await verifyArchives(
+    zips.map((zip) => zip.blob),
+    expected,
+    plan.limits.partBytes,
+    digester,
+  );
+
   return {
     state,
     counts,
+    largestFileBytes: attachments.reduce((largest, file) => Math.max(largest, file.size), 0),
     ledger,
     parts: zips,
-    manifestSha256: manifestEntry.sha256,
+    manifestSha256: documents.find(({ path }) => path === 'manifest.json')?.sha256 ?? '',
     internalReport: new Blob([internalReport(ledger)], { type: 'text/csv' }),
     createdAt: now.getTime(),
   };
 }
 
-/** Gives every file a unique path and spreads files over parts in order. */
-function placeFiles(issues: readonly IssueRecord[], partBytes: number) {
-  const files = new Map<string, PlacedFile[]>();
+const tooLarge = () =>
+  new EvidlixError(
+    'LIMIT_REACHED',
+    'The package does not fit into the allowed number and size of ZIP files. Select fewer work items, fields or files.',
+  );
+
+/** Gives every file a unique path. */
+function nameFiles(issues: readonly IssueRecord[]): Map<string, PlacedFile[]> {
+  return new Map(
+    issues.map((issue) => [
+      issue.id,
+      issue.files
+        .filter((file) => file.state === 'done')
+        .map((file) => ({
+          ...file,
+          // The attachment ID keeps identical names apart on every file system.
+          path: `attachments/${safeSegment(issue.key)}/${file.id}-${safeSegment(file.filename)}`,
+          part: 1,
+        })),
+    ]),
+  );
+}
+
+/** Assigns files to parts in order, counting everything a ZIP file adds. */
+function spread(
+  files: readonly PlacedFile[],
+  entryOf: (file: PlacedFile) => ZipEntry,
+  reserved: number,
+  partBytes: number,
+): number {
   let part = 1;
-  let used = 0;
-  for (const issue of issues) {
-    const placed: PlacedFile[] = [];
-    for (const file of issue.files) {
-      if (file.state !== 'done') continue;
-      if (used > 0 && used + file.size > partBytes) {
-        part += 1;
-        used = 0;
-      }
-      used += file.size;
-      // The attachment ID keeps identical names apart on every file system.
-      const path = `attachments/${safeSegment(issue.key)}/${file.id}-${safeSegment(file.filename)}`;
-      placed.push({ ...file, path, part });
+  let used = reserved + END_SIZE;
+  for (const file of files) {
+    const size = entryOverhead(entryOf(file));
+    if (used + size > partBytes) {
+      if (size + END_SIZE > partBytes) throw tooLarge();
+      part += 1;
+      used = END_SIZE;
     }
-    files.set(issue.id, placed);
+    used += size;
+    file.part = part;
   }
-  return { files, parts: part };
+  return part;
 }
 
 /**
@@ -201,7 +291,11 @@ function manifestItems(
   issues: readonly IssueRecord[],
   issuePath: (issue: IssueRecord) => string,
 ) {
-  const placed = new Map([...files.values()].flat().map((file) => [file.id, file]));
+  const placed = new Map(
+    issues.flatMap((issue) =>
+      (files.get(issue.id) ?? []).map((file) => [`${issue.key} ${file.id}`, file]),
+    ),
+  );
   const pages = new Map(issues.map((issue) => [issue.key, issuePath(issue)]));
   return ledger.map((item) => {
     if (item.status !== 'COMPLETE') {
@@ -210,12 +304,14 @@ function manifestItems(
         status: item.status,
         issueKey: item.type === 'issue' ? null : item.issueKey,
         ...(item.type === 'field' ? { fieldId: item.id } : {}),
+        // Part of something that is included, so its ID gives nothing away.
+        ...(item.type === 'content' ? { id: item.id } : {}),
         reason: item.reason,
         description: item.reason ? REASONS[item.reason] : null,
       };
     }
     const common = { type: item.type, status: item.status, issueKey: item.issueKey, id: item.id };
-    const file = item.type === 'attachment' ? placed.get(item.id ?? '') : undefined;
+    const file = item.type === 'attachment' ? placed.get(`${item.issueKey} ${item.id}`) : undefined;
     if (!file) return { ...common, path: pages.get(item.issueKey ?? '') };
     return {
       ...common,
@@ -230,7 +326,11 @@ function manifestItems(
   });
 }
 
-function summaryCsv(plan: ExportPlan, issues: readonly IssueRecord[]): string {
+function summaryCsv(
+  plan: ExportPlan,
+  issues: readonly IssueRecord[],
+  notReproduced: readonly LedgerItem[],
+): string {
   const { includeComments, includeAttachments } = plan.content;
   return csv([
     [
@@ -238,6 +338,7 @@ function summaryCsv(plan: ExportPlan, issues: readonly IssueRecord[]): string {
       ...plan.fields.map((field) => field.name),
       ...(includeComments ? ['Comments included', 'Comments withheld'] : []),
       ...(includeAttachments ? ['Files included', 'Files not included'] : []),
+      'Fields and comments with content not shown',
     ],
     ...issues.map((issue) => [
       issue.key,
@@ -251,6 +352,7 @@ function summaryCsv(plan: ExportPlan, issues: readonly IssueRecord[]): string {
             issue.files.filter((file) => file.state !== 'done').length,
           ]
         : []),
+      notReproduced.filter((item) => item.issueKey === issue.key).length,
     ]),
   ]);
 }

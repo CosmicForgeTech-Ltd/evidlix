@@ -68,6 +68,7 @@ export const REASONS = {
   DOWNLOAD_FAILED: 'File could not be downloaded',
   SIZE_MISMATCH: 'Downloaded file did not match the size recorded in Jira',
   CHANGED_DURING_EXPORT: 'Work item kept changing while the package was being prepared',
+  CONTENT_NOT_REPRODUCED: 'Some content could not be shown outside Jira',
   CANCELLED: 'The export was stopped before this item was processed',
 } as const;
 export type Reason = keyof typeof REASONS;
@@ -87,7 +88,8 @@ const DELIBERATE: ReadonlySet<Reason> = new Set<Reason>([
 export const isDeliberate = (reason: Reason) => DELIBERATE.has(reason);
 
 export type ItemStatus = 'COMPLETE' | 'OMITTED' | 'FAILED';
-export type ItemType = 'issue' | 'comment' | 'attachment' | 'field';
+/** `content` is a part of a field or comment that is otherwise included. */
+export type ItemType = 'issue' | 'comment' | 'attachment' | 'field' | 'content';
 
 /** One line of the delivery ledger. Private details never enter the package. */
 export interface LedgerItem {
@@ -130,7 +132,11 @@ export interface IssueRecord {
   comments: CommentRecord[];
   commentLedger: { id: string; status: ItemStatus; reason: Reason }[];
   commentsFailed: boolean;
+  /** State of every comment read, withheld ones included, to notice changes. */
+  commentMarks: Map<string, string>;
   files: FileRecord[];
+  /** State of the list of attached files when it was read. */
+  fileMark: string;
   passes: number;
 }
 

@@ -6,7 +6,15 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { inlineDigester } from '../../static/app/src/export/digest';
 import { buildPackage } from '../../static/app/src/export/package';
-import { bytesOf, doc, FakeJira, manyIssues, type FakeIssue } from '../support/fakeJira';
+import { verifyArchives } from '../../static/app/src/export/verify';
+import {
+  bytesOf,
+  doc,
+  FakeJira,
+  manyIssues,
+  type FakeComment,
+  type FakeIssue,
+} from '../support/fakeJira';
 import { client, exportAll, NOW, open, prepare } from '../support/harness';
 
 const issue = (n: number, extra: Partial<FakeIssue> = {}): FakeIssue => ({
@@ -251,6 +259,360 @@ describe('restricted content', () => {
   });
 });
 
+describe('which files a restricted comment brings', () => {
+  const secret = { jsdPublic: false as const };
+  const media = (attrs: object, type = 'media') => ({
+    type: 'doc',
+    content: [{ type: 'mediaSingle', content: [{ type, attrs: { type: 'file', ...attrs } }] }],
+  });
+  /** The markup that a real Jira Cloud site returned for a file and for an image. */
+  const renderedFile = (id: string, uuid: string) =>
+    `<p><span class="nobr"><a href="/rest/api/3/attachment/content/${id}" title="x attached to DEMO-1" data-attachment-type="file" data-attachment-name="x" data-media-services-type="file" data-media-services-id="${uuid}" rel="noreferrer">x<sup><img class="rendericon" src="/images/icons/link_attachment_7.gif"/></sup></a></span></p>`;
+  const renderedImage = (id: string, uuid: string) =>
+    `<p><span class="image-wrap"><a id="1_thumb" href="/rest/api/3/attachment/content/${id}" file-preview-id="${id}"><jira-attachment-thumbnail url="https://x.invalid/rest/api/3/attachment/thumbnail/${id}?default=false"><img src="https://x.invalid/rest/api/3/attachment/thumbnail/${id}" data-attachment-type="thumbnail" data-media-services-id="${uuid}" /></jira-attachment-thumbnail></a></span></p>`;
+  const file = (id: string, filename = `file-${id}.txt`) => ({
+    id,
+    filename,
+    bytes: bytesOf(`BYTES-${id}`),
+  });
+  const outcome = async (comments: FakeComment[], files = [file('81'), file('82')]) => {
+    const { pkg, everything } = await exportAll(new FakeJira([issue(1, { comments, files })]));
+    const all = everything();
+    const result: Record<string, string | null> = {};
+    for (const item of pkg.ledger.filter((entry) => entry.type === 'attachment')) {
+      result[String(item.id)] = item.reason;
+      // Names, bytes and IDs of withheld files appear nowhere in the package.
+      if (item.reason) expect(all).not.toMatch(new RegExp(`BYTES-${item.id}|${item.id}-`));
+      else expect(all).toContain(`BYTES-${item.id}`);
+    }
+    return result;
+  };
+
+  it('finds exactly the right ones from real Jira markup, duplicate names included', async () => {
+    for (const rendered of [renderedFile, renderedImage]) {
+      expect(
+        await outcome(
+          [{ id: '1', ...secret, body: media({ id: 'u-1' }), renderedBody: rendered('81', 'u-1') }],
+          [file('81', 'same.txt'), file('82', 'same.txt')],
+        ),
+      ).toEqual({ 81: 'RESTRICTED_FILE', 82: null });
+    }
+  });
+
+  it('does not count a plain link as the explanation for an embedded file', async () => {
+    expect(
+      await outcome([
+        {
+          id: '1',
+          ...secret,
+          body: media({ id: 'u-unknown' }),
+          renderedBody: '<a href="/secure/attachment/81/x">link</a>',
+        },
+      ]),
+    ).toEqual({ 81: 'RESTRICTED_FILE', 82: 'RESTRICTION_UNCERTAIN' });
+  });
+
+  it('withholds every file with a name that was used without an ID', async () => {
+    expect(
+      await outcome(
+        [{ id: '1', ...secret, body: media({ id: 'u', alt: 'same.txt' }, 'mediaInline') }],
+        [file('81', 'same.txt'), file('82', 'same.txt'), file('83')],
+      ),
+    ).toEqual({ 81: 'RESTRICTED_FILE', 82: 'RESTRICTED_FILE', 83: null });
+  });
+
+  it('treats file names and links in the text as references', async () => {
+    expect(await outcome([{ id: '1', ...secret, body: doc('see FILE-81.txt') }])).toEqual({
+      81: 'RESTRICTION_UNCERTAIN',
+      82: null,
+    });
+    const link = {
+      type: 'doc',
+      content: [
+        {
+          type: 'paragraph',
+          content: [
+            {
+              type: 'text',
+              text: 'here',
+              marks: [
+                {
+                  type: 'link',
+                  attrs: { href: 'https://x.invalid/rest/api/3/attachment/content/82' },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    expect(await outcome([{ id: '1', ...secret, body: link }])).toEqual({
+      81: null,
+      82: 'RESTRICTED_FILE',
+    });
+  });
+
+  it('lets the restriction win when two comments show the same file', async () => {
+    const shared = { body: media({ id: 'u-1' }), renderedBody: renderedFile('81', 'u-1') };
+    expect(
+      await outcome([
+        { id: '1', ...shared },
+        { id: '2', ...shared, visibility: { type: 'group', value: 'staff' } },
+      ]),
+    ).toEqual({ 81: 'RESTRICTED_FILE', 82: null });
+  });
+
+  const nested = (depth: number): object =>
+    depth === 0
+      ? { type: 'media', attrs: { type: 'file', id: 'deep' } }
+      : { type: 'panel', content: [nested(depth - 1)] };
+  it.each([
+    ['a body that is not a document', 'text'],
+    ['a missing body', undefined],
+    ['damaged content', { type: 'doc', content: 'x' }],
+    ['content nested too deeply to inspect', { type: 'doc', content: [nested(70)] }],
+    ['media without any details', { type: 'doc', content: [{ type: 'media' }] }],
+  ])('withholds all files after a restricted comment with %s', async (_name, body) => {
+    expect(await outcome([{ id: '1', ...secret, body }])).toEqual({
+      81: 'RESTRICTION_UNCERTAIN',
+      82: 'RESTRICTION_UNCERTAIN',
+    });
+  });
+
+  it('treats a reply like the comment it answers', async () => {
+    const reply = { body: doc('REPLY'), renderedBody: renderedFile('82', 'x') };
+    const fake = (parent?: FakeComment) =>
+      new FakeJira([
+        issue(1, {
+          files: [file('82')],
+          comments: [...(parent ? [parent] : []), { id: '2', parentId: '1', ...reply }],
+        }),
+      ]);
+    for (const [parent, comment, attachment] of [
+      [{ id: '1', body: doc('P') }, null, null],
+      [{ id: '1', body: doc('P'), ...secret }, 'RESTRICTION_UNCERTAIN', 'RESTRICTED_FILE'],
+      [undefined, 'RESTRICTION_UNCERTAIN', 'RESTRICTED_FILE'],
+    ] as const) {
+      const { pkg, everything } = await exportAll(fake(parent));
+      const find = (id: string) => pkg.ledger.find((item) => item.id === id)?.reason;
+      expect(find('82')).toBe(attachment);
+      if (comment) expect(everything()).not.toContain('REPLY');
+      else expect(find('2')).toBe(null);
+    }
+  });
+});
+
+describe('access that changes without changing the time of the last update', () => {
+  const setup = async () => {
+    const fake = new FakeJira([
+      issue(1, {
+        comments: [{ id: '1', body: doc('NOW-PRIVATE') }],
+        files: [{ id: '5', filename: 'now-private.txt', bytes: bytesOf('PRIVATE-BYTES') }],
+      }),
+      issue(2, {
+        comments: [{ id: '2', body: doc('STAYS') }],
+        files: [{ id: '6', filename: 'stays.txt', bytes: bytesOf('STAYS-TOO') }],
+      }),
+    ]);
+    const { run } = await prepare(fake);
+    return { fake, run, one: fake.issues[0] };
+  };
+  const changes: [string, (issue: FakeIssue) => void, RegExp][] = [
+    [
+      'a comment is restricted to a role',
+      (i) => (i.comments![0].visibility = { type: 'role', value: 'Team' }),
+      /NOW-PRIVATE/,
+    ],
+    ['a comment becomes internal', (i) => (i.comments![0].jsdPublic = false), /NOW-PRIVATE/],
+    ['a comment is hidden from this user', (i) => (i.comments![0].onlyFor = ['x']), /NOW-PRIVATE/],
+    ['a comment is deleted', (i) => (i.comments = []), /NOW-PRIVATE/],
+    [
+      'a file is hidden from this user',
+      (i) => (i.files![0].onlyFor = ['x']),
+      /PRIVATE-BYTES|5-now/,
+    ],
+    ['a file is deleted', (i) => (i.files = []), /PRIVATE-BYTES|5-now/],
+    [
+      'a file is listed but denied',
+      (i) => (i.files![0].contentDenied = true),
+      /PRIVATE-BYTES|5-now/,
+    ],
+    [
+      'a restricted comment now shows a file',
+      (i) =>
+        (i.comments![0] = {
+          ...i.comments![0],
+          jsdPublic: false,
+          renderedBody: '/rest/api/3/attachment/content/5',
+        }),
+      /NOW-PRIVATE|PRIVATE-BYTES|5-now/,
+    ],
+    [
+      'the item gets a security level',
+      (i) => (i.security = { id: '1', name: 'L' }),
+      /DEMO-1|PRIVATE/,
+    ],
+    ['the item is hidden or deleted', (i) => (i.onlyFor = ['x']), /DEMO-1|PRIVATE/],
+  ];
+
+  it.each(changes)('is noticed before a download: %s', async (_name, change, gone) => {
+    const { run, one } = await setup();
+    await run.run();
+    expect(await run.confirm()).toBe(true);
+    change(one);
+    expect(await run.confirm()).toBe(false);
+    await run.run();
+    const pkg = await buildPackage(run.plan, run.issues, inlineDigester, NOW);
+    const { everything } = await open(pkg);
+    expect(everything()).not.toMatch(gone);
+    expect(everything()).toContain('STAYS-TOO');
+    expect(await run.confirm()).toBe(true);
+  });
+
+  it.each(changes)('is noticed while the export runs: %s', async (_name, change, gone) => {
+    const { fake, run, one } = await setup();
+    let done = false;
+    fake.before = (call) => {
+      // Right after the content was collected and before it is checked.
+      if (done || !call.path.endsWith('/bulkfetch')) return;
+      if (!(call.body?.fields as string[]).includes('summary')) {
+        done = true;
+        change(one);
+      }
+    };
+    await run.run();
+    expect(done).toBe(true);
+    if (!(await run.confirm())) await run.run();
+    const { everything } = await open(
+      await buildPackage(run.plan, run.issues, inlineDigester, NOW),
+    );
+    expect(everything()).not.toMatch(gone);
+  });
+
+  it('fails instead of guessing when a check cannot be completed', async () => {
+    const { fake, run } = await setup();
+    await run.run();
+    for (const [path, fault, code] of [
+      ['/bulkfetch', { status: 500 }, 'PROVIDER_UNAVAILABLE'],
+      ['/comment/list', 'network', 'PROVIDER_UNAVAILABLE'],
+      ['/attachment/5', { status: 401 }, 'AUTH_REQUIRED'],
+      ['/attachment/5', { status: 429, headers: { 'retry-after': '900' } }, 'RATE_LIMITED'],
+    ] as const) {
+      fake.fault = (call) => (call.path.endsWith(path) ? fault : undefined);
+      await expect(run.confirm()).rejects.toMatchObject({ code });
+    }
+    fake.fault = null;
+    expect(await run.confirm()).toBe(true);
+  });
+
+  it('does not report a change when Jira only answers the quick check differently', async () => {
+    const { fake, run } = await setup();
+    await run.run();
+    fake.fault = (call) =>
+      call.path.endsWith('/comment/list')
+        ? { status: 200, body: new TextEncoder().encode('{"values":[{"id":"1"}]}') }
+        : undefined;
+    expect(await run.confirm()).toBe(true);
+  });
+});
+
+describe('content that cannot be reproduced', () => {
+  const macro = { type: 'doc', content: [{ type: 'extension', attrs: { key: 'chart' } }] };
+  it('makes the package partial, and every record of it agrees', async () => {
+    const fake = new FakeJira([
+      issue(1, {
+        fields: {
+          summary: 'x',
+          description: macro,
+          status: { strange: true },
+        },
+        comments: [
+          { id: '1', body: macro },
+          { id: '2', body: { type: 'doc', content: [null, 'x', { type: 'text' }] } },
+          { id: '3', body: doc('fine') },
+          { id: '4', body: 42 },
+        ],
+      }),
+      issue(2),
+    ]);
+    const { pkg, manifest, text } = await exportAll(fake);
+    expect(pkg.state).toBe('PARTIAL');
+    const parts = pkg.ledger.filter((item) => item.reason === 'CONTENT_NOT_REPRODUCED');
+    expect(parts.map((item) => item.id)).toEqual(['status', 'description', '1', '2', '4']);
+    expect(pkg.counts.failed).toBe(5);
+    expect(manifest.counts).toEqual(pkg.counts);
+    expect(manifest.run.state).toBe('PARTIAL');
+    expect(manifest.items.filter((item) => item.reason === 'CONTENT_NOT_REPRODUCED')).toHaveLength(
+      5,
+    );
+    expect(text('index.html')).toContain('5 fields or comments: Some content could not be shown');
+    expect(text('summary.csv')).toMatch(/"DEMO-1".*,5\r\n/);
+    expect(text('summary.csv')).toContain('[Some content cannot be shown outside Jira]');
+    expect(await pkg.internalReport.text()).toContain('"description"'.slice(1, -1));
+  });
+
+  it('does not mistake looks or embedded files for lost content', async () => {
+    const styled = {
+      type: 'doc',
+      content: [
+        {
+          type: 'paragraph',
+          content: [
+            { type: 'text', text: 'a', marks: [{ type: 'textColor' }, { type: 'strong' }] },
+          ],
+        },
+        { type: 'media', attrs: { type: 'file', id: 'u' } },
+      ],
+    };
+    const { pkg, text } = await exportAll(
+      new FakeJira([issue(1, { fields: { summary: 'x', description: styled, status: null } })]),
+    );
+    expect(pkg.state).toBe('COMPLETE');
+    expect(text('issues/DEMO-1.html')).toContain('<strong>a</strong>');
+  });
+});
+
+describe('the finished archive', () => {
+  const pathOf = (name: string) => `evidlix-march-handover/${name}`;
+  it('is read back, so damage of any kind is found before it can be downloaded', async () => {
+    const { pkg, files, manifest } = await exportAll(new FakeJira(manyIssues(2, 300)));
+    const sha = (data: Uint8Array) => createHash('sha256').update(data).digest('hex');
+    const expected = new Map(
+      [...files].map(([path, data]) => [pathOf(path), { bytes: data.length, sha256: sha(data) }]),
+    );
+    const zip = pkg.parts[0].blob;
+    const check = (blobs: Blob[], want = expected, max = 1e6) =>
+      verifyArchives(blobs, want, max, inlineDigester);
+    await expect(check([zip])).resolves.toBeUndefined();
+    expect(manifest.items.length).toBeGreaterThan(0);
+
+    const raw = new Uint8Array(await zip.arrayBuffer());
+    // One changed byte anywhere in a stored file.
+    const at = Buffer.from(raw).indexOf(Buffer.from(new Uint8Array(300).fill(2)));
+    const flipped = raw.slice();
+    flipped[at + 150] ^= 1;
+    await expect(check([new Blob([flipped])])).rejects.toThrow('does not match');
+    await expect(check([new Blob([raw.slice(0, -1)])])).rejects.toThrow('damaged');
+    await expect(check([new Blob([raw, new Uint8Array(1)])])).rejects.toThrow('damaged');
+    await expect(check([zip, zip])).rejects.toThrow('unexpected');
+    await expect(check([])).rejects.toThrow('missing');
+    await expect(check([zip], expected, 100)).rejects.toThrow('larger');
+    const fewer = new Map(expected);
+    fewer.delete(pathOf('index.html'));
+    await expect(check([zip], fewer)).rejects.toThrow('unexpected');
+    await expect(
+      check([zip], new Map(expected).set(pathOf('extra'), { bytes: 0, sha256: '' })),
+    ).rejects.toThrow('missing');
+  });
+
+  it('is not handed over when the browser returns different bytes than it hashed', async () => {
+    const { run } = await prepare(new FakeJira(manyIssues(1)));
+    await run.run();
+    run.issues[0].files[0].blob = new Blob([new Uint8Array(64)]);
+    await expect(buildPackage(run.plan, run.issues, inlineDigester, NOW)).rejects.toThrow();
+  });
+});
+
 describe('changes while the export runs', () => {
   it('removes a work item whose access is revoked after it was read', async () => {
     const fake = new FakeJira([issue(1), issue(2, { fields: { summary: 'TAKEN-AWAY' } })]);
@@ -399,7 +761,8 @@ describe('failures', () => {
     fake.issues[1].updated = '2026-12-02T09:00:00.000+0000';
     fake.calls = [];
     await run.recheckCollected();
-    expect(fake.calls.map((call) => call.path)).toEqual(['/rest/api/3/issue/bulkfetch']);
+    // It only looks; it downloads nothing.
+    expect(fake.calls.some((call) => call.path.includes('/content/'))).toBe(false);
 
     const pkg = await buildPackage(plan, run.issues, inlineDigester, NOW);
     const { files } = await open(pkg);
@@ -464,17 +827,52 @@ describe('selection and bounds', () => {
     expect(text('index.html')).toContain('More work items matched');
   });
 
-  it('splits large packages into parts that verify together', async () => {
-    const {
-      pkg,
-      files: extracted,
-      manifest,
-      text,
-    } = await exportAll(new FakeJira(manyIssues(10, 100)), { limits: { partBytes: 250 } });
-    expect(pkg.parts).toHaveLength(5);
-    expect(manifest.parts).toBe(5);
-    expect(pkg.parts[0].name).toBe('evidlix-march-handover-part-1-of-5.zip');
-    expect(text('SHA256SUMS').trim().split('\n')).toHaveLength(extracted.size - 1);
+  it.each([26_000, 26_500, 27_000, 41_111])(
+    'splits packages into parts that stay below %i bytes, documents included',
+    async (partBytes) => {
+      const result = await exportAll(new FakeJira(manyIssues(12, 5000)), { limits: { partBytes } });
+      const { pkg, manifest, files, text } = result;
+      expect(pkg.parts.length).toBeGreaterThan(2);
+      expect(manifest.parts).toBe(pkg.parts.length);
+      for (const { blob } of pkg.parts) expect(blob.size).toBeLessThanOrEqual(partBytes);
+      expect(pkg.parts[0].name).toBe(`evidlix-march-handover-part-1-of-${pkg.parts.length}.zip`);
+      expect(text('SHA256SUMS').trim().split('\n')).toHaveLength(files.size - 1);
+      // The manifest says where each file really is.
+      const inPart = await Promise.all(
+        pkg.parts.map(async (part) => (await open({ ...pkg, parts: [pkg.parts[0], part] })).files),
+      );
+      for (const item of manifest.items.filter((entry) => entry.type === 'attachment')) {
+        expect(inPart[(item as { part?: number }).part! - 1].has(item.path!)).toBe(true);
+      }
+    },
+  );
+
+  it('refuses a package that cannot fit, instead of exceeding a limit', async () => {
+    for (const limits of [{ partBytes: 2000 }, { partBytes: 26_000, maxParts: 2 }]) {
+      await expect(exportAll(new FakeJira(manyIssues(12, 5000)), { limits })).rejects.toMatchObject(
+        { code: 'LIMIT_REACHED' },
+      );
+    }
+  });
+
+  it('applies limits that became smaller to files already collected', async () => {
+    const fake = new FakeJira([issue(1, { files })]);
+    const { plan, run } = await prepare(fake);
+    await run.run();
+    run.useLimits({ ...plan.limits, maxFileBytes: 5, maxFiles: 2 });
+    await run.run();
+    const pkg = await buildPackage(run.plan, run.issues, inlineDigester, NOW);
+    expect(pkg.ledger.filter((item) => item.type === 'attachment').map((i) => i.reason)).toEqual([
+      null,
+      null,
+      'FILE_TOO_LARGE',
+      'FILE_LIMIT_REACHED',
+    ]);
+    run.useLimits(plan.limits);
+    await run.run();
+    expect(
+      (await buildPackage(run.plan, run.issues, inlineDigester, NOW)).counts.filesIncluded,
+    ).toBe(3);
   });
 
   it('reports requested keys that Jira does not return, and follows moved items', async () => {

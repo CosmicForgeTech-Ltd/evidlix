@@ -181,7 +181,8 @@ main > section,
 .button.danger:hover {
   background: var(--danger-hover);
 }
-.button:disabled {
+.button:disabled,
+.button[aria-disabled='true'] {
   border-color: transparent;
   background: var(--ds-background-disabled, #0515240f);
   color: var(--ds-text-disabled, #080f214a);
@@ -584,4 +585,17 @@ dialog::backdrop {
   .facts dd {
     margin-bottom: 12px;
   }
+}
+
+.package-list {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.package-list li {
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+}
+.package-list p {
+  margin: 4px 0 0;
 }

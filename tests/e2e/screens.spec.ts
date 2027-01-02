@@ -23,7 +23,7 @@ test.describe('screens', () => {
       await toReview(app);
       await shot('3-review');
       await create(app);
-      await expect(app.getByRole('link', { name: 'Download package' })).toBeVisible();
+      await expect(app.getByRole('button', { name: 'Download package' })).toBeVisible();
       await shot('4-package');
       await page.setViewportSize({ width: 920, height: 1500 });
       await shot('4-package-full');
@@ -33,7 +33,11 @@ test.describe('screens', () => {
       await app.getByRole('button', { name: 'Back' }).click();
       await shot('2-content-full');
       await app.getByRole('button', { name: 'History' }).click();
+      await app.getByText('Packages and sharing').first().click();
+      await page.setViewportSize({ width: 920, height: 1000 });
       await shot('5-history');
+      await app.getByRole('button', { name: 'Help' }).click();
+      await shot('6-help');
     });
   }
 });

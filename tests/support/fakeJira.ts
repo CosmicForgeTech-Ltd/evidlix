@@ -12,6 +12,7 @@ export interface FakeComment {
   renderedBody?: string;
   visibility?: { type: string; value: string };
   jsdPublic?: boolean;
+  parentId?: string;
   /** Only these users may see it. */
   onlyFor?: string[];
 }
@@ -25,6 +26,8 @@ export interface FakeFile {
   onlyFor?: string[];
   /** Size Jira reports, when it should differ from the real one. */
   reportedSize?: number;
+  /** Still listed on the work item, but no longer readable itself. */
+  contentDenied?: boolean;
 }
 
 export interface FakeIssue {
@@ -131,6 +134,20 @@ export class FakeJira {
     };
   }
 
+  private comment(
+    { onlyFor: _onlyFor, renderedBody, author, ...comment }: FakeComment,
+    rendered: boolean,
+  ) {
+    return {
+      created: '2026-11-01T10:00:00.000+0000',
+      updated: '2026-11-01T10:00:00.000+0000',
+      jsdPublic: true,
+      ...comment,
+      author: { accountId: 'acc-2', displayName: author ?? 'Sam Example' },
+      ...(rendered ? { renderedBody: renderedBody ?? '' } : {}),
+    };
+  }
+
   handle(method: string, path: string, rawBody: string | null): FakeResponse | 'network' {
     const body = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : null;
     const call: Call = { method, path, body };
@@ -189,22 +206,34 @@ export class FakeJira {
         total: list.length,
         comments: list
           .slice(startAt, startAt + Number(url.searchParams.get('maxResults')))
-          .map(({ onlyFor: _onlyFor, renderedBody, author, ...comment }) => ({
-            created: '2026-11-01T10:00:00.000+0000',
-            updated: '2026-11-01T10:00:00.000+0000',
-            jsdPublic: true,
-            ...comment,
-            author: { accountId: 'acc-2', displayName: author ?? 'Sam Example' },
-            ...(rendered ? { renderedBody: renderedBody ?? '' } : {}),
-          })),
+          .map((comment) => this.comment(comment, rendered)),
       });
+    }
+    if (method === 'POST' && url.pathname === '/rest/api/3/comment/list') {
+      const ids = (body?.ids as number[]).map(String);
+      if (ids.length > 1000 || ids.length === 0) return json(400, {});
+      const values = visible
+        .flatMap((issue) => issue.comments ?? [])
+        .filter((comment) => this.visible(comment) && ids.includes(comment.id))
+        .map((comment) => this.comment(comment, false));
+      return json(200, { values, total: values.length, isLast: true });
+    }
+    const attachment = /^\/rest\/api\/3\/attachment\/(\d+)$/.exec(url.pathname);
+    if (method === 'GET' && attachment) {
+      const file = visible
+        .flatMap((issue) => issue.files ?? [])
+        .find(({ id }) => id === attachment[1]);
+      return file && this.visible(file) && !file.contentDenied
+        ? json(200, { id: Number(file.id), filename: file.filename, size: file.bytes.length })
+        : json(404, { errorMessages: ['Not found.'] });
     }
     const content = /^\/rest\/api\/3\/attachment\/content\/(\d+)$/.exec(url.pathname);
     if (method === 'GET' && content) {
       const file = visible
         .flatMap((issue) => issue.files ?? [])
         .find(({ id }) => id === content[1]);
-      if (!file || !this.visible(file)) return json(404, { errorMessages: ['Not found.'] });
+      if (!file || !this.visible(file) || file.contentDenied)
+        return json(404, { errorMessages: ['Not found.'] });
       return {
         status: 200,
         headers: { 'content-type': file.mimeType ?? 'application/octet-stream' },

@@ -150,12 +150,14 @@ export function Checkbox({
 }
 
 const STATES: Record<RunState, [string, string]> = {
-  QUEUED: ['Waiting', 'neutral'],
   RUNNING: ['In progress', 'info'],
+  PAUSED: ['Paused', 'warning'],
   COMPLETE: ['Complete', 'success'],
   PARTIAL: ['Partial', 'warning'],
   FAILED: ['Failed', 'error'],
   CANCELLED: ['Stopped', 'neutral'],
+  EXPIRED: ['Not finished', 'neutral'],
+  INVALIDATED: ['Withdrawn', 'error'],
 };
 
 export function StateTag({ state }: { state: RunState }) {

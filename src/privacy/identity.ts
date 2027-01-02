@@ -32,3 +32,8 @@ export function ownerKey(context: InvocationContext): string {
 export function randomId(): string {
   return randomBytes(12).toString('hex');
 }
+
+/** Review codes are secrets, so only their hash is stored. */
+export const newReviewCode = () => randomBytes(16).toString('hex');
+export const reviewHash = (code: string) =>
+  createHash('sha256').update(`evidlix-review\n${code}`).digest('hex');

@@ -10,6 +10,7 @@
     "node": ">=22.23.4"
   },
   "scripts": {
+    "build:checksum": "node scripts/build-checksum.mjs",
     "build": "vite build --config static/app/vite.config.ts",
     "typecheck": "tsc --noEmit",
     "lint": "eslint . --max-warnings 0",

@@ -15,7 +15,12 @@ import {
  * `cancelled` turns unprocessed work into explicit omissions, so nothing can
  * disappear from the record.
  */
-export function buildLedger(plan: ExportPlan, issues: readonly IssueRecord[]): LedgerItem[] {
+export function buildLedger(
+  plan: ExportPlan,
+  issues: readonly IssueRecord[],
+  /** Parts of included fields and comments that turned out not to be reproducible. */
+  notReproduced: readonly LedgerItem[] = [],
+): LedgerItem[] {
   const items: LedgerItem[] = [];
   const names = new Map(plan.fields.map((field) => [field.id, field.name]));
   const add = (item: Partial<LedgerItem> & Pick<LedgerItem, 'type' | 'status'>) =>
@@ -73,7 +78,7 @@ export function buildLedger(plan: ExportPlan, issues: readonly IssueRecord[]): L
   for (const key of plan.preview.notAccessible) {
     add({ type: 'issue', status: 'OMITTED', reason: 'NOT_ACCESSIBLE', issueKey: key });
   }
-  return items;
+  return [...items, ...notReproduced];
 }
 
 function statusOf(state: IssueRecord['state']): ItemStatus {

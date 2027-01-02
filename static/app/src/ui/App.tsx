@@ -64,6 +64,8 @@ export function App() {
 function Main({ boot, launch }: { boot: Bootstrap; launch: Launch }) {
   const [view, setView] = useState<View>('new');
   const [presets, setPresets] = useState<Preset[] | null>(null);
+  /** Changes when the user's data is deleted, which also ends a running export. */
+  const [generation, setGeneration] = useState(0);
   const [error, setError] = useState<EvidlixError | null>(null);
   const { entitlement } = boot;
 
@@ -111,6 +113,7 @@ function Main({ boot, launch }: { boot: Bootstrap; launch: Launch }) {
         {/* Stays mounted so a running export survives a look at another view. */}
         <div hidden={view !== 'new'}>
           <Wizard
+            key={generation}
             launch={launch}
             boot={boot}
             presets={presets ?? []}
@@ -131,7 +134,15 @@ function Main({ boot, launch }: { boot: Bootstrap; launch: Launch }) {
             }
           />
         )}
-        {view === 'plan' && <PlanAndData boot={boot} onDataDeleted={() => setPresets([])} />}
+        {view === 'plan' && (
+          <PlanAndData
+            boot={boot}
+            onDataDeleted={() => {
+              setPresets([]);
+              setGeneration(generation + 1);
+            }}
+          />
+        )}
         {view === 'help' && <Help limits={entitlement.limits} version={boot.appVersion} />}
       </main>
     </>

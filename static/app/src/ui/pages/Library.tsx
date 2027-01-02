@@ -1,6 +1,11 @@
 import { useEffect, useState } from 'react';
 import type { EvidlixError } from '../../../../../src/shared/errors';
-import type { Preset, RunRecord } from '../../../../../src/shared/types';
+import type {
+  PackageRevision,
+  Preset,
+  ReviewRecord,
+  RunRecord,
+} from '../../../../../src/shared/types';
 import { asError, call } from '../../adapter/bridge';
 import { bytes } from '../../export/documents';
 import {
@@ -12,12 +17,48 @@ import {
   Loading,
   number,
   StateTag,
+  TextField,
   when,
 } from '../components';
+
+const REVISION: Record<PackageRevision['status'], [string, string]> = {
+  valid: ['Current', 'success'],
+  replaced: ['Replaced', 'neutral'],
+  withdrawn: ['Withdrawn', 'error'],
+};
+
+/** Every package that was made, newest first, so that a checksum can be looked up later. */
+function Revisions({ revisions }: { revisions: readonly PackageRevision[] }) {
+  return (
+    <ul className="package-list">
+      {[...revisions].reverse().map((entry) => {
+        const [label, tone] = REVISION[entry.status];
+        return (
+          <li key={entry.revision}>
+            Package {entry.revision} <span className={`tag state ${tone}`}>{label}</span>{' '}
+            <StateTag state={entry.state} />
+            <p className="hint">
+              Created {when(entry.createdAt)}
+              {entry.closedAt && `, ${label.toLowerCase()} ${when(entry.closedAt)}`}.{' '}
+              {count(entry.counts.issuesIncluded, 'work item')},{' '}
+              {count(entry.counts.commentsIncluded, 'comment')},{' '}
+              {count(entry.counts.filesIncluded, 'file')} in{' '}
+              {count(entry.partSizes.length, 'ZIP file')}. Downloaded{' '}
+              {count(entry.downloads, 'time')}.
+            </p>
+            <p className="code checksum">{entry.manifestSha256}</p>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
 
 export function History() {
   const [runs, setRuns] = useState<RunRecord[] | null>(null);
   const [error, setError] = useState<EvidlixError | null>(null);
+  const [shared, setShared] = useState<{ code: string; run: RunRecord } | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
   useEffect(() => {
     let active = true;
     call('listRuns').then(
@@ -29,11 +70,32 @@ export function History() {
     };
   }, []);
 
+  const change = async (runId: string, work: () => Promise<RunRecord>) => {
+    setBusy(runId);
+    setError(null);
+    try {
+      const next = await work();
+      setRuns((current) => current?.map((run) => (run.runId === runId ? next : run)) ?? null);
+    } catch (reason) {
+      setError(asError(reason));
+    } finally {
+      setBusy(null);
+    }
+  };
+  const share = ({ runId }: RunRecord) =>
+    change(runId, async () => {
+      const result = await call('shareRun', { runId });
+      setShared(result);
+      return result.run;
+    });
+
   return (
     <>
       <Heading>History</Heading>
-      <p className="lead">Your own exports. Packages are never stored, only these totals.</p>
-      {error && <ErrorMessage error={error} title="History could not be loaded" />}
+      <p className="lead">
+        Your own exports. Packages are never stored, only their totals and checksums.
+      </p>
+      {error && <ErrorMessage error={error} title="History could not be loaded or changed" />}
       {!runs && !error && <Loading label="Loading history" />}
       {runs?.length === 0 && (
         <p className="empty">No exports yet. Create a handover to see it here.</p>
@@ -60,10 +122,32 @@ export function History() {
                     {run.restrictedApproved && (
                       <span className="tag warning">Restricted content</span>
                     )}
-                    {run.manifestSha256 && (
+                    {run.revisions.length > 0 && (
                       <details>
-                        <summary>Manifest checksum</summary>
-                        <p className="code checksum">{run.manifestSha256}</p>
+                        <summary>Packages and sharing</summary>
+                        <Revisions revisions={run.revisions} />
+                        <p className="hint">
+                          {run.sharedUntil
+                            ? `Shared for review until ${when(run.sharedUntil)}.`
+                            : 'Only you can see this record.'}
+                        </p>
+                        <div className="actions">
+                          <Button busy={busy === run.runId} onClick={() => void share(run)}>
+                            {run.sharedUntil ? 'Create a new review code' : 'Share for review'}
+                          </Button>
+                          {run.sharedUntil && (
+                            <Button
+                              busy={busy === run.runId}
+                              onClick={() =>
+                                void change(run.runId, () =>
+                                  call('unshareRun', { runId: run.runId }),
+                                )
+                              }
+                            >
+                              Stop sharing
+                            </Button>
+                          )}
+                        </div>
                       </details>
                     )}
                   </td>
@@ -83,7 +167,91 @@ export function History() {
           </table>
         </div>
       )}
+      <ReviewShared />
+      {shared && (
+        <Dialog title="Review code" onClose={() => setShared(null)}>
+          <p>
+            A colleague can enter this code under History on this site. They see the title, results
+            and checksums of “{shared.run.title}”, but no work items, no files and not your name.
+          </p>
+          <p className="code checksum">{shared.code}</p>
+          <p className="hint">
+            It works until {when(shared.run.sharedUntil ?? '')} or until you stop sharing. It is
+            shown only once.
+          </p>
+          <div className="actions">
+            <Button variant="primary" onClick={() => setShared(null)}>
+              Done
+            </Button>
+          </div>
+        </Dialog>
+      )}
     </>
+  );
+}
+
+/** Lets a reviewer compare a received package with what was really made. */
+function ReviewShared() {
+  const [code, setCode] = useState('');
+  const [record, setRecord] = useState<ReviewRecord | null>(null);
+  const [error, setError] = useState<EvidlixError | null>(null);
+  const [busy, setBusy] = useState(false);
+  const open = async () => {
+    setBusy(true);
+    setError(null);
+    setRecord(null);
+    try {
+      setRecord(await call('getSharedRun', { code }));
+    } catch (reason) {
+      setError(asError(reason));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <section aria-labelledby="review">
+      <h2 id="review">Review someone else’s export</h2>
+      <form
+        noValidate
+        onSubmit={(event) => {
+          event.preventDefault();
+          void open();
+        }}
+      >
+        {error && error.field !== 'code' && (
+          <ErrorMessage error={error} title="The record could not be opened" />
+        )}
+        <TextField
+          label="Review code"
+          hint="Ask the person who made the export for a code."
+          value={code}
+          autoComplete="off"
+          spellCheck={false}
+          error={error?.field === 'code' ? error.message : undefined}
+          onChange={(event) => setCode(event.target.value)}
+        />
+        <div className="actions">
+          <Button type="submit" busy={busy}>
+            Open record
+          </Button>
+        </div>
+      </form>
+      <div role="status">
+        {record && (
+          <>
+            <h3>{record.title}</h3>
+            <p>
+              <StateTag state={record.state} />
+              {record.restrictedApproved && <span className="tag warning">Restricted content</span>}
+            </p>
+            <p className="hint">
+              Started {when(record.startedAt)}. Readable until {when(record.sharedUntil)}.
+            </p>
+            <Revisions revisions={record.revisions} />
+          </>
+        )}
+      </div>
+    </section>
   );
 }
 

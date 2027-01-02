@@ -28,10 +28,17 @@ export function Help({ limits, version }: { limits: RunLimits; version: string }
           Something you selected is missing, for example because a download failed, you lost access
           or a limit was reached.
         </dd>
+        <dt>Withdrawn</dt>
+        <dd>
+          Access, content or rules changed after the package was made, so it can no longer be
+          downloaded. Build it again.
+        </dd>
         <dt>Failed</dt>
         <dd>No work item could be included, so there is no package.</dd>
         <dt>Stopped</dt>
         <dd>You ended the export without creating a package.</dd>
+        <dt>Not finished</dt>
+        <dd>The page was closed before the export ended.</dd>
       </dl>
       <h2>Common problems</h2>
       <h3>Comments or files are missing</h3>
@@ -39,6 +46,18 @@ export function Help({ limits, version }: { limits: RunLimits; version: string }
         Restricted and internal comments are left out, and so are files attached to them. If Evidlix
         cannot tell whether something is restricted, it leaves it out and marks the package as
         partial. An administrator can allow exceptions.
+      </p>
+      <h3>A download takes a moment to start</h3>
+      <p>
+        Before every download Evidlix asks Jira again whether you can still see everything in the
+        package, and checks your plan and the site rules. If something changed, the package is
+        discarded and you can build a new one. Copies that were already downloaded cannot be taken
+        back.
+      </p>
+      <h3>Some content could not be shown outside Jira</h3>
+      <p>
+        Macros, app content and some special fields have no readable form outside Jira. The package
+        marks each place and counts as partial. Trying again does not change this.
       </p>
       <h3>Jira asks to slow down</h3>
       <p>
@@ -49,6 +68,12 @@ export function Help({ limits, version }: { limits: RunLimits; version: string }
       <p>The download was damaged, so the file is left out. Choose “Retry failed items”.</p>
       <h3>The page was closed during an export</h3>
       <p>Nothing was saved. Start the export again.</p>
+      <h2>Let a colleague review an export</h2>
+      <p>
+        Open History, choose “Packages and sharing” and then “Share for review”. The code lets
+        another licensed user of this site read the results and checksums of that one export. It
+        never opens work items or files.
+      </p>
       <h2>Limits</h2>
       <p>
         One handover holds up to {number(limits.maxIssues)} work items and {number(limits.maxFiles)}{' '}

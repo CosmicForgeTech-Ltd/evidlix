@@ -7,6 +7,7 @@ Evidlix is a Forge app for Jira Cloud. You select work items, choose exactly whi
 - Reads Jira only as the person using it. It can never export more than that person can see.
 - Leaves out restricted and internal content unless an administrator allows it and the user approves it for that one handover.
 - Builds the package in the browser. No work item content is stored or sent to CosmicForge or anyone else.
+- Checks access, plan and site rules again before every download.
 
 **Status:** built and tested against a synthetic Jira. Not yet registered with Atlassian, tested on a live site or listed on the Marketplace. See [requirements](docs/requirements.md) and [live acceptance](docs/release/acceptance.md).
 

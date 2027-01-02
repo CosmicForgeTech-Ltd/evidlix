@@ -14,6 +14,12 @@ const UTF8 = 0x0800;
 const MAX_32 = 0xffffffff;
 export const MAX_ENTRIES = 65_000;
 
+/** Size of the record that ends every archive. */
+export const END_SIZE = 22;
+/** What one entry adds to an archive: its data, two headers and its name twice. */
+export const entryOverhead = (entry: ZipEntry): number =>
+  entry.storedSize + 30 + 46 + 2 * new TextEncoder().encode(entry.path).length;
+
 /**
  * Writes a ZIP file around existing blobs without copying their contents, so an
  * archive needs almost no memory beyond the files it contains.
@@ -63,7 +69,7 @@ export function buildZip(entries: readonly ZipEntry[], modified: Date): Blob {
   }
 
   const directorySize = directory.reduce((sum, item) => sum + item.length, 0);
-  const end = new Uint8Array(22);
+  const end = new Uint8Array(END_SIZE);
   const endView = new DataView(end.buffer);
   endView.setUint32(0, 0x06054b50, true);
   endView.setUint16(8, entries.length, true);

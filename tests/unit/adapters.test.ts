@@ -11,7 +11,7 @@ vi.mock('@forge/kvs', () => ({
 }));
 
 import { forgeStore } from '../../src/storage/store';
-import { JiraClient, sleepFor } from '../../static/app/src/adapter/jira';
+import { fileMeta, JiraClient, sleepFor } from '../../static/app/src/adapter/jira';
 import { pool } from '../../static/app/src/jobs/pool';
 import { loadPreview } from '../../static/app/src/jobs/preview';
 import { LICENSED_LIMITS } from '../../src/shared/limits';
@@ -33,6 +33,20 @@ describe('Forge storage adapter', () => {
     ]);
     await forgeStore.get('k');
     expect(kvs.api.get).toHaveBeenCalledWith('k');
+  });
+  it('creates a key only once, and tells a taken key from a failure', async () => {
+    kvs.api.set.mockResolvedValueOnce(undefined);
+    expect(await forgeStore.create('k', 1, 1)).toBe(true);
+    expect(kvs.api.set).toHaveBeenCalledWith('k', 1, {
+      ttl: { value: 1, unit: 'DAYS' },
+      keyPolicy: 'FAIL_IF_EXISTS',
+    });
+    kvs.api.set.mockRejectedValue(new Error('refused'));
+    kvs.api.get.mockResolvedValueOnce(0);
+    expect(await forgeStore.create('k', 1, 1)).toBe(false);
+    kvs.api.get.mockResolvedValueOnce(undefined);
+    await expect(forgeStore.create('k', 1, 1)).rejects.toThrow('refused');
+    kvs.api.set.mockReset();
   });
   it('deletes in transactions of 25 and notices failures', async () => {
     await forgeStore.deleteMany(Array.from({ length: 60 }, (_, i) => `k${i}`));
@@ -116,7 +130,123 @@ describe('Jira client', () => {
     ).toHaveLength(1);
     expect(
       (await page({ issues: [{ id: '1' }], nextPageToken: 't' }).searchIds('x', 5)).warnings,
+    ).toEqual([
+      'The search result changed while it was read, so it may be incomplete.',
+      'Jira returned the same page twice, so the search may be incomplete.',
+    ]);
+    expect(
+      (await page({ issues: [{ id: '1' }], isLast: false }).searchIds('x', 5)).warnings,
     ).toHaveLength(1);
+  });
+
+  /** Answers each request with the next of the given pages, repeating the last. */
+  const answers = (...pages: unknown[]) => {
+    let calls = 0;
+    const jira = new JiraClient({
+      request: () => Promise.resolve(Response.json(pages[Math.min(calls++, pages.length - 1)])),
+      sleep: () => Promise.resolve(),
+    });
+    return { jira, count: () => calls };
+  };
+  const comment = (id: number) => ({ id: String(id) });
+
+  it('reads comments again when their list changes between pages', async () => {
+    const { jira, count } = answers(
+      { comments: [comment(1), comment(2)], total: 3 },
+      { comments: [comment(3)], total: 4 },
+      { comments: [comment(1), comment(3)], total: 2 },
+    );
+    expect((await jira.comments('1', false)).map(({ id }) => id)).toEqual(['1', '3']);
+    expect(count()).toBe(3);
+  });
+
+  it.each([
+    ['the same page again and again', { comments: [comment(1)], total: 2 }],
+    ['one comment twice', { comments: [comment(1), comment(1)], total: 2 }],
+    ['fewer than announced', { comments: [], total: 2 }],
+    ['more than announced', { comments: [comment(1), comment(2)], total: 1 }],
+    ['no list', { total: 0 }],
+    ['no total', { comments: [] }],
+    ['a comment without an ID', { comments: [{}], total: 1 }],
+    ['something else entirely', [1]],
+    ['nothing', null],
+  ])('never takes incomplete comments for complete: %s', async (_name, page) => {
+    const { jira, count } = answers(page);
+    await expect(jira.comments('1', false)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(count()).toBeLessThanOrEqual(6);
+  });
+
+  it('refuses answers it cannot understand', async () => {
+    const calls: ((jira: JiraClient) => Promise<unknown>)[] = [
+      (jira) => jira.listFields(),
+      (jira) => jira.searchFilters(''),
+      (jira) => jira.searchIds('x', 5),
+      (jira) => jira.bulkFetch(['1'], []),
+      (jira) => jira.commentsById(['1']),
+    ];
+    for (const ask of calls) {
+      for (const body of ['<html>', '{}', 'null', '{"issues":[{"id":"x"}],"values":[{}]}']) {
+        const jira = new JiraClient({ request: () => Promise.resolve(new Response(body)) });
+        await expect(ask(jira)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      }
+    }
+  });
+
+  it('gives up after a bounded number of tries and counts what happened', async () => {
+    for (const [fault, diagnostics] of [
+      ['network', { throttled: 0, retries: 4, outages: 1 }],
+      [{ status: 503 }, { throttled: 0, retries: 4, outages: 1 }],
+      [
+        { status: 429, headers: { 'retry-after': '1' } },
+        { throttled: 5, retries: 4, outages: 0 },
+      ],
+    ] as const) {
+      const fake = new FakeJira([]);
+      fake.fault = () => fault;
+      const jira = client(fake);
+      await expect(jira.listFields()).rejects.toBeDefined();
+      expect(fake.calls).toHaveLength(5);
+      expect(jira.diagnostics).toEqual(diagnostics);
+    }
+    // Answers that will not change are never asked for twice.
+    for (const status of [400, 401, 403, 404, 410]) {
+      const fake = new FakeJira([]);
+      fake.fault = () => ({ status });
+      await expect(client(fake).listFields()).rejects.toBeDefined();
+      expect(fake.calls).toHaveLength(1);
+    }
+  });
+
+  it('ends a request that never answers', async () => {
+    vi.useFakeTimers();
+    try {
+      const jira = new JiraClient({
+        request: () => new Promise(() => undefined),
+        sleep: () => Promise.resolve(),
+      });
+      const call = expect(jira.listFields()).rejects.toMatchObject({
+        code: 'PROVIDER_UNAVAILABLE',
+      });
+      await vi.advanceTimersByTimeAsync(301_000);
+      await call;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('treats damaged file details as an error, not as a missing file', () => {
+    expect(fileMeta(undefined)).toEqual([]);
+    const good = { id: '1', filename: 'a', size: 1 };
+    for (const bad of [
+      {},
+      'x',
+      [null],
+      [{ ...good, id: 1 }],
+      [{ ...good, size: -1 }],
+      [{ id: '1' }],
+    ]) {
+      expect(() => fileMeta(bad)).toThrow();
+    }
   });
 });
 

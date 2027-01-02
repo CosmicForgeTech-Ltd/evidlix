@@ -2,9 +2,12 @@ import { EvidlixError } from '../shared/errors';
 import { LICENSED_LIMITS } from '../shared/limits';
 import type {
   ContentSelection,
+  Diagnostics,
+  PackageReference,
   PresetInput,
   RestrictedApproval,
   RunCounts,
+  RunReference,
   RunSummaryInput,
   SavedScope,
   ScopeType,
@@ -145,16 +148,26 @@ export function startRunInput(value: unknown): StartRunInput {
   const raw = object(value, 'run');
   if (!SCOPES.includes(raw.scopeType as ScopeType)) fail('The scope is not valid.', 'scope');
   return {
+    requestId: recordId(raw.requestId, 'requestId'),
     title: text(raw.title, 'title', 'Handover title', 120),
     scopeType: raw.scopeType as ScopeType,
+    requested: integer(
+      raw.requested,
+      'scope',
+      'The number of work items',
+      1,
+      LICENSED_LIMITS.maxIssues,
+    ),
     content: content(raw.content),
     restricted: restricted(raw.restricted),
   };
 }
 
+const MAX_COUNT = 10_000_000;
+
 function counts(value: unknown): RunCounts {
   const raw = object(value, 'counts');
-  const count = (key: keyof RunCounts, max = 10_000_000) => integer(raw[key], key, 'Count', 0, max);
+  const count = (key: keyof RunCounts, max = MAX_COUNT) => integer(raw[key], key, 'Count', 0, max);
   return {
     issuesRequested: count('issuesRequested'),
     issuesIncluded: count('issuesIncluded'),
@@ -166,27 +179,97 @@ function counts(value: unknown): RunCounts {
   };
 }
 
-const FINAL_STATES = ['COMPLETE', 'PARTIAL', 'FAILED', 'CANCELLED'] as const;
+function diagnostics(value: unknown): Diagnostics {
+  const raw = object(value, 'diagnostics');
+  const count = (key: keyof Diagnostics) => integer(raw[key], key, 'Count', 0, MAX_COUNT);
+  return { throttled: count('throttled'), retries: count('retries'), outages: count('outages') };
+}
 
-export function runSummaryInput(value: unknown): RunSummaryInput {
-  const raw = object(value, 'summary');
-  const state = FINAL_STATES.find((candidate) => candidate === raw.state);
-  if (!state) fail('The run state is not valid.', 'state');
-  const sha = raw.manifestSha256;
-  if (sha !== null && (typeof sha !== 'string' || !/^[0-9a-f]{64}$/.test(sha))) {
+export function runReference(value: unknown): RunReference {
+  const raw = object(value, 'run');
+  return {
+    runId: recordId(raw.runId, 'runId'),
+    attempt: integer(raw.attempt, 'attempt', 'Attempt', 1, MAX_COUNT),
+  };
+}
+
+function checksum(value: unknown): string {
+  if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value)) {
     fail('The manifest checksum is not valid.', 'manifestSha256');
   }
+  return value;
+}
+
+export function packageReference(value: unknown): PackageReference {
+  const raw = object(value, 'package');
+  return { ...runReference(raw), manifestSha256: checksum(raw.manifestSha256) };
+}
+
+/** Null stands for the preparer's own report instead of a part of the package. */
+export function partNumber(value: unknown): number | null {
+  const { part } = object(value, 'package');
+  return part === null ? null : integer(part, 'part', 'Part', 1, 1000);
+}
+
+export function reviewCode(value: unknown): string {
+  const code = object(value, 'review').code;
+  const clean = typeof code === 'string' ? code.trim().toLowerCase() : '';
+  if (!/^[0-9a-f]{32}$/.test(clean)) fail('This is not a valid review code.', 'code');
+  return clean;
+}
+
+const RESULTS = ['COMPLETE', 'PARTIAL', 'FAILED'] as const;
+
+/** Rejects results that contradict themselves, whoever sent them. */
+export function runSummaryInput(value: unknown): RunSummaryInput {
+  const raw = object(value, 'summary');
+  const state = RESULTS.find((candidate) => candidate === raw.state);
+  if (!state) fail('The run state is not valid.', 'state');
+  if (!Array.isArray(raw.partSizes) || raw.partSizes.length > 1000) {
+    fail('The package parts are not valid.', 'partSizes');
+  }
   const summary: RunSummaryInput = {
-    runId: recordId(raw.runId, 'runId'),
+    ...runReference(raw),
     state,
     counts: counts(raw.counts),
-    parts: integer(raw.parts, 'parts', 'Parts', 0, 1000),
-    manifestSha256: sha,
+    largestFileBytes: integer(
+      raw.largestFileBytes,
+      'largestFileBytes',
+      'Largest file',
+      0,
+      Number.MAX_SAFE_INTEGER,
+    ),
+    partSizes: raw.partSizes.map((size) =>
+      integer(size, 'partSizes', 'Part size', 1, Number.MAX_SAFE_INTEGER),
+    ),
+    manifestSha256: raw.manifestSha256 === null ? null : checksum(raw.manifestSha256),
+    diagnostics: diagnostics(raw.diagnostics),
   };
-  if (state === 'COMPLETE' && summary.counts.failed > 0) {
-    fail('A run with failed items cannot be complete.', 'state');
-  }
+  const contradiction = contradictionIn(summary);
+  if (contradiction) fail(`The result is not consistent: ${contradiction}.`, 'summary');
   return summary;
+}
+
+function contradictionIn(summary: RunSummaryInput): string | null {
+  const { state, counts: c, largestFileBytes: largest, partSizes, manifestSha256 } = summary;
+  const stored = partSizes.reduce((sum, size) => sum + size, 0);
+  const missing = c.issuesRequested - c.issuesIncluded;
+  if (missing < 0) return 'more work items included than requested';
+  if (c.omitted + c.failed < missing) return 'missing work items without a reason';
+  if (c.issuesIncluded === 0 && (c.commentsIncluded > 0 || c.filesIncluded > 0)) {
+    return 'content without work items';
+  }
+  if (largest > c.bytes || c.bytes > largest * c.filesIncluded) return 'file sizes do not add up';
+  if (state === 'FAILED') {
+    return c.issuesIncluded > 0 || partSizes.length > 0 || manifestSha256 !== null
+      ? 'a failed run has no package'
+      : null;
+  }
+  if (c.issuesIncluded === 0) return 'a package without work items';
+  if (partSizes.length === 0 || manifestSha256 === null) return 'a package without its checksum';
+  if (stored < c.bytes) return 'the package is smaller than its files';
+  if (state === 'COMPLETE' && c.failed > 0) return 'failed items in a complete package';
+  return null;
 }
 
 export function policyInput(value: unknown): Omit<SitePolicy, 'schemaVersion' | 'updatedAt'> {

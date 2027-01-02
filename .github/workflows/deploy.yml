@@ -20,9 +20,13 @@ jobs:
   guard:
     runs-on: ubuntu-24.04
     steps:
-      - name: Production comes from main only
-        if: inputs.environment == 'production' && github.ref != 'refs/heads/main'
-        run: echo "::error::Run this workflow from main to deploy production." && exit 1
+      - name: Staging comes from staging, production from main
+        env:
+          EXPECTED: ${{ inputs.environment == 'production' && 'main' || 'staging' }}
+        run: |
+          [ "$GITHUB_REF" = "refs/heads/$EXPECTED" ] && exit 0
+          echo "::error::Run this workflow from $EXPECTED."
+          exit 1
 
   test:
     needs: guard
@@ -54,6 +58,14 @@ jobs:
           node-version-file: .nvmrc
       - run: npm ci
       - run: npm run build
+      - name: This is the build that was tested
+        env:
+          TESTED: ${{ needs.test.outputs.build }}
+        run: |
+          build=$(npm run --silent build:checksum)
+          [ -n "$TESTED" ] && [ "$build" = "$TESTED" ] && exit 0
+          echo "::error::The build is $build, but $TESTED was tested."
+          exit 1
       - run: npm install --global @forge/cli@16.2.0
       - run: forge settings set usage-analytics false
       - run: forge lint --non-interactive
@@ -61,11 +73,16 @@ jobs:
       - name: Upgrade the test site
         if: inputs.environment == 'staging' && vars.FORGE_SITE != ''
         run: forge install --upgrade --environment staging --site "$SITE" --product jira --non-interactive
-      - name: Record the deployment
+      - name: Record the deployment and check that Forge lists it
+        env:
+          BUILD: ${{ needs.test.outputs.build }}
         run: |
+          forge deploy list --environment "$TARGET" > deployments.txt
+          [ -s deployments.txt ] || { echo "::error::Forge lists no deployment."; exit 1; }
           {
-            echo "Deployed \`$GITHUB_SHA\` to $TARGET"
+            echo "Deployed \`$GITHUB_SHA\` (build \`$BUILD\`) to $TARGET"
             echo '```'
-            forge deploy list --environment "$TARGET" | head -8
+            head -8 deployments.txt
             echo '```'
+            echo 'Now run the smoke test in docs/release/runbook.md.'
           } >> "$GITHUB_STEP_SUMMARY"

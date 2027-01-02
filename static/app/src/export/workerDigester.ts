@@ -1,8 +1,11 @@
 import { inlineDigester, type Digest, type Digester, type PackedText } from './digest';
 
+/** Far longer than hashing the largest file takes; after that the worker is stuck. */
+const WORKER_TIMEOUT_MS = 60_000;
+
 /**
  * Hashes and compresses off the main thread so the page stays responsive.
- * If the browser refuses the worker, the same code runs inline.
+ * If the browser refuses the worker or it stops answering, the same code runs inline.
  */
 export function createDigester(): Digester & { dispose(): void } {
   let worker: Worker | null = null;
@@ -35,6 +38,7 @@ export function createDigester(): Digester & { dispose(): void } {
   const call = async <T>(message: object, fallback: () => Promise<T>): Promise<T> => {
     const target = worker;
     if (!target) return fallback();
+    const timer = setTimeout(abandon, WORKER_TIMEOUT_MS);
     try {
       return await new Promise<T>((resolve, reject) => {
         const id = next++;
@@ -43,6 +47,8 @@ export function createDigester(): Digester & { dispose(): void } {
       });
     } catch {
       return fallback();
+    } finally {
+      clearTimeout(timer);
     }
   };
 

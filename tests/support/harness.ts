@@ -24,7 +24,7 @@ export const NOTHING_RESTRICTED: RestrictedApproval = {
 export const NOW = new Date('2026-12-01T12:00:00.000Z');
 
 export function client(fake: FakeJira, waits: number[] = []): JiraClient {
-  let clock = 0;
+  let clock = Date.now();
   return new JiraClient({
     request: fake.request,
     now: () => clock,

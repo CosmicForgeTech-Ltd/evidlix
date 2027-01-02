@@ -49,6 +49,8 @@ export class ForgeHost {
   license: unknown = undefined;
   extension: Record<string, unknown> = { type: 'jira:globalPage' };
   moduleKey = 'evidlix-global-page';
+  exportsPaused = false;
+  accountId = 'acc-1';
   dark = false;
   /** Delay for file downloads, to observe a run in progress. */
   fileDelayMs = 0;
@@ -63,7 +65,9 @@ export class ForgeHost {
       store: this.store,
       isJiraAdmin: () => Promise.resolve(this.jira.admin),
       licenseOverride: () => undefined,
+      exportsPaused: () => this.exportsPaused,
       now: () => new Date(),
+      wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       log: () => undefined,
     });
 
@@ -71,7 +75,7 @@ export class ForgeHost {
     switch (command) {
       case 'getContext':
         return {
-          accountId: 'acc-1',
+          accountId: this.accountId,
           cloudId: 'cloud-1',
           moduleKey: this.moduleKey,
           environmentType: this.environment,
@@ -81,7 +85,7 @@ export class ForgeHost {
         return this.dark;
       case 'invoke':
         return this.service().invoke(call.functionKey as ApiName, call.payload, {
-          accountId: 'acc-1',
+          accountId: this.accountId,
           cloudId: 'cloud-1',
           installContext: 'ari:cloud:jira::site/cloud-1',
           environmentType: this.environment,

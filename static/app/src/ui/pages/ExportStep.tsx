@@ -2,10 +2,9 @@ import { useEffect, useMemo, useState } from 'react';
 import { groupByReason } from '../../domain/ledger';
 import { REASONS } from '../../domain/model';
 import { bytes } from '../../export/documents';
-import type { HandoverPackage } from '../../export/package';
 import type { Progress } from '../../jobs/exportRun';
 import { Button, count, ErrorMessage, Heading, Loading, Message, number } from '../components';
-import type { useExport } from '../useExport';
+import type { Download, useExport } from '../useExport';
 
 const PHASES: Record<Progress['phase'], string> = {
   content: 'Reading work items',
@@ -18,6 +17,7 @@ const NOUNS = {
   comment: ['comment', 'comments'],
   attachment: ['file', 'files'],
   field: ['field value', 'field values'],
+  content: ['field or comment', 'fields or comments'],
 } as const;
 
 export function ExportStep({
@@ -77,18 +77,26 @@ export function ExportStep({
       </>
     );
   }
-  if (status.step === 'ready') {
+  if (status.step === 'withdrawn') {
     return (
-      <Result
-        pkg={status.pkg}
-        expired={status.expired}
-        retryable={status.retryable}
-        historyFailed={job.historyFailed}
-        onRecheck={() => void job.recheck()}
-        onRetry={() => void job.resume()}
-        onNew={onNew}
-      />
+      <>
+        <Heading>This package can no longer be downloaded</Heading>
+        <ErrorMessage error={status.error} title="The package was discarded" />
+        <p>
+          Build it again to get a package with what you may share now. Copies you already downloaded
+          are not affected, so replace them if you sent them.
+        </p>
+        <div className="actions">
+          <Button variant="primary" onClick={() => void job.resume()}>
+            Build again
+          </Button>
+          <Button onClick={onNew}>New handover</Button>
+        </div>
+      </>
     );
+  }
+  if (status.step === 'ready') {
+    return <Result status={status} job={job} onNew={onNew} />;
   }
   return null;
 }
@@ -151,26 +159,26 @@ const OUTCOME = {
 } as const;
 
 function Result({
-  pkg,
-  expired,
-  retryable,
-  historyFailed,
-  onRecheck,
-  onRetry,
+  status,
+  job,
   onNew,
 }: {
-  pkg: HandoverPackage;
-  expired: boolean;
-  retryable: boolean;
-  historyFailed: boolean;
-  onRecheck: () => void;
-  onRetry: () => void;
+  status: Extract<ReturnType<typeof useExport>['status'], { step: 'ready' }>;
+  job: ReturnType<typeof useExport>;
   onNew: () => void;
 }) {
+  const { pkg, retryable, checking, saved, error } = status;
   const [tone, title, text] = OUTCOME[pkg.state];
   const groups = useMemo(() => groupByReason(pkg.ledger), [pkg]);
   const { counts } = pkg;
-  const report = useObjectUrl(pkg.internalReport);
+  const many = pkg.parts.length > 1;
+  const busy = checking !== null;
+  // Not really disabled, which would take the focus away from the button just used.
+  const button = (target: Download) => ({
+    'aria-busy': checking === target,
+    'aria-disabled': busy,
+    onClick: () => void job.download(target),
+  });
 
   return (
     <>
@@ -183,45 +191,41 @@ function Result({
         {count(counts.filesIncluded, 'file')} ({bytes(counts.bytes)}).
       </p>
 
-      {pkg.state !== 'FAILED' &&
-        (expired ? (
-          <Message tone="warning" title="Access needs to be checked again">
-            <p>
-              This package is more than 30 minutes old. Evidlix checks that you still have access
-              before you download it.
-            </p>
-            <Button variant="primary" onClick={onRecheck}>
-              Check access and rebuild
-            </Button>
-          </Message>
-        ) : (
-          <section aria-labelledby="downloads">
-            <h2 id="downloads">Download</h2>
-            {pkg.parts.length > 1 && (
-              <p>Send all {pkg.parts.length} files. Recipients extract them into one folder.</p>
-            )}
-            <ul className="downloads">
-              {pkg.parts.map((part, index) => (
-                <Download
-                  key={part.name}
-                  blob={part.blob}
-                  name={part.name}
-                  label={
-                    pkg.parts.length > 1
-                      ? `Download part ${index + 1} of ${pkg.parts.length}`
-                      : 'Download package'
-                  }
-                />
-              ))}
-            </ul>
-            <p>Manifest checksum (SHA-256)</p>
-            <p className="code checksum">{pkg.manifestSha256}</p>
-            <p className="hint">
-              Send this checksum separately, for example by email, so the recipient can confirm that
-              the package is the one you made.
-            </p>
-          </section>
-        ))}
+      {error && <ErrorMessage error={error} title="The download did not start" />}
+      <p role="status" className={busy ? 'loading' : 'visually-hidden'}>
+        {busy && <span className="spinner" aria-hidden="true" />}
+        {busy && 'Checking that you can still share everything in this package'}
+        {!busy && saved.length > 0 && 'Download started'}
+      </p>
+      {pkg.state !== 'FAILED' && (
+        <section aria-labelledby="downloads">
+          <h2 id="downloads">Download</h2>
+          <p>
+            {many &&
+              `Send all ${pkg.parts.length} files. Recipients extract them into one folder. `}
+            Evidlix checks your access, your plan and the site rules before every download.
+          </p>
+          <ul className="downloads">
+            {pkg.parts.map((part, index) => (
+              <li key={part.name}>
+                <Button variant="primary" {...button(index)}>
+                  {many ? `Download part ${index + 1} of ${pkg.parts.length}` : 'Download package'}
+                </Button>
+                <span className="hint">
+                  {part.name}, {bytes(part.blob.size)}
+                  {saved.includes(index) && ' (downloaded)'}
+                </span>
+              </li>
+            ))}
+          </ul>
+          <p>Manifest checksum (SHA-256)</p>
+          <p className="code checksum">{pkg.manifestSha256}</p>
+          <p className="hint">
+            Send this checksum separately, for example by email, so the recipient can confirm that
+            the package is the one you made.
+          </p>
+        </section>
+      )}
 
       {groups.length > 0 && (
         <section aria-labelledby="omitted">
@@ -238,9 +242,7 @@ function Result({
             ))}
           </ul>
           <p>
-            <a href={report} download="evidlix-internal-report.csv">
-              Download the internal report
-            </a>
+            <Button {...button('report')}>Download the internal report</Button>
           </p>
           <p className="hint">
             It names every item that was left out. Keep it in your team: it is not part of the
@@ -248,38 +250,14 @@ function Result({
           </p>
         </section>
       )}
-      {historyFailed && (
-        <p className="hint">Your history could not be updated. The package is not affected.</p>
-      )}
       <div className="actions">
-        {retryable && <Button onClick={onRetry}>Retry failed items</Button>}
+        {retryable && (
+          <Button disabled={busy} onClick={() => void job.resume()}>
+            Retry failed items
+          </Button>
+        )}
         <Button onClick={onNew}>New handover</Button>
       </div>
     </>
   );
-}
-
-function Download({ blob, name, label }: { blob: Blob; name: string; label: string }) {
-  const url = useObjectUrl(blob);
-  return (
-    <li>
-      <a className="button primary" href={url} download={name}>
-        {label}
-      </a>
-      <span className="hint">
-        {name}, {bytes(blob.size)}
-      </span>
-    </li>
-  );
-}
-
-function useObjectUrl(blob: Blob): string | undefined {
-  const [url, setUrl] = useState<string>();
-  useEffect(() => {
-    const created = URL.createObjectURL(blob);
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- the URL is an external resource
-    setUrl(created);
-    return () => URL.revokeObjectURL(created);
-  }, [blob]);
-  return url;
 }

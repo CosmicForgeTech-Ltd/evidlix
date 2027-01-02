@@ -23,6 +23,15 @@ export class MemoryStore implements Store {
     this.data.set(key, structuredClone(value));
     this.ttl.set(key, ttlDays);
   }
+  /** Checks and writes without giving way in between, like Forge's FAIL_IF_EXISTS. */
+  async create<T>(key: string, value: T, ttlDays: number) {
+    this.check();
+    await Promise.resolve();
+    if (this.data.has(key)) return false;
+    this.data.set(key, structuredClone(value));
+    this.ttl.set(key, ttlDays);
+    return true;
+  }
   async deleteMany(keys: string[]) {
     this.check();
     await Promise.resolve();

@@ -6,6 +6,7 @@ import {
   type FileRecord,
   type FinalState,
   type IssueRecord,
+  type JiraField,
   type LedgerItem,
 } from '../domain/model';
 import { extensionOf } from '../domain/files';
@@ -80,6 +81,7 @@ const ITEM_LABEL = {
   comment: ['comment', 'comments'],
   attachment: ['file', 'files'],
   field: ['field value', 'field values'],
+  content: ['field or comment', 'fields or comments'],
 } as const;
 
 export interface PlacedFile extends FileRecord {
@@ -153,14 +155,24 @@ ${parts > 1 ? `<p>This handover has ${parts} ZIP files. Extract all of them into
 `;
 }
 
+/** Gives each field and comment its own way to report content it cannot show. */
+export interface PageContext {
+  within(part: { type: 'field' | 'comment'; id: string; name: string | null }): RenderContext;
+}
+
 export function issuePage(
   plan: ExportPlan,
   issue: IssueRecord,
   files: readonly PlacedFile[],
-  context: RenderContext,
+  context: PageContext,
 ): string {
   const summaryField = plan.fields.find((field) => field.id === 'summary');
-  const summary = summaryField ? formatField(summaryField, issue.fields.summary).text : '';
+  // Every formatted value reports what it could not show, under the right name.
+  const inField = (field: JiraField) =>
+    context.within({ type: 'field', id: field.id, name: field.name });
+  const summary = summaryField
+    ? formatField(summaryField, issue.fields.summary, inField(summaryField)).text
+    : '';
   const shown = plan.fields.filter(
     (field) => field.id !== 'summary' && !issue.missingFields.includes(field.id),
   );
@@ -180,7 +192,7 @@ ${
     ? `<dl>${short
         .map(
           (field) =>
-            `<dt>${html(field.name)}</dt><dd>${formatField(field, issue.fields[field.id], context).html}</dd>`,
+            `<dt>${html(field.name)}</dt><dd>${formatField(field, issue.fields[field.id], inField(field)).html}</dd>`,
         )
         .join('')}</dl>`
     : ''
@@ -188,7 +200,7 @@ ${
 ${documents
   .map(
     (field) =>
-      `<h2>${html(field.name)}</h2>${formatField(field, issue.fields[field.id], context).html}`,
+      `<h2>${html(field.name)}</h2>${formatField(field, issue.fields[field.id], inField(field)).html}`,
   )
   .join('')}
 ${
@@ -201,7 +213,7 @@ ${
             : issue.comments
                 .map(
                   (comment) =>
-                    `<article class="comment"><p><strong>${html(comment.author)}</strong> <span class="note">${html(utc(comment.created))}${comment.updated && comment.updated !== comment.created ? `, edited ${html(utc(comment.updated))}` : ''}</span>${comment.restricted ? ' <span class="tag">Restricted in Jira</span>' : ''}</p>${adfToHtml(comment.body, context)}</article>`,
+                    `<article class="comment"><p><strong>${html(comment.author)}</strong> <span class="note">${html(utc(comment.created))}${comment.updated && comment.updated !== comment.created ? `, edited ${html(utc(comment.updated))}` : ''}</span>${comment.restricted ? ' <span class="tag">Restricted in Jira</span>' : ''}</p>${adfToHtml(comment.body, context.within({ type: 'comment', id: comment.id, name: null }))}</article>`,
                 )
                 .join('')
       }${withheldComments > 0 ? `<p class="note">${plural(withheldComments, 'comment')} withheld.</p>` : ''}`

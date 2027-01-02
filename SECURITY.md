@@ -12,6 +12,12 @@ We ask for reasonable time to fix a problem before it is published. We follow th
 
 The version deployed on the Atlassian Marketplace. Forge delivers updates to every site.
 
+## Dependencies
+
+Versions are exact and locked. CI fails on known high or critical vulnerabilities, on every push and, once it runs from `main`, every week. Automatic update pull requests are off because this repository keeps only the branches `staging` and `main`; updates are reviewed monthly.
+
+> Release owner: turn on Dependabot alerts, secret scanning and push protection in the repository settings. They create no branches.
+
 ## How the app is protected
 
 See [data and security](docs/data-and-security.md).

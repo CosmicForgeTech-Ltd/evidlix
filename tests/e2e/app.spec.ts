@@ -1,16 +1,16 @@
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { AxeBuilder } from '@axe-core/playwright';
 import type { FrameLocator, Page } from '@playwright/test';
 import { unzipSync } from 'fflate';
 import { bytesOf, manyIssues } from '../support/fakeJira';
-import { create, expect, test, toReview } from './forge';
+import { create, expect, test, toReview, type ForgeHost } from './forge';
 
-async function download(page: Page, app: FrameLocator) {
+async function download(page: Page, app: FrameLocator, name = 'Download package') {
   const [file] = await Promise.all([
     page.waitForEvent('download'),
-    app.getByRole('link', { name: 'Download package' }).click(),
+    app.getByRole('button', { name }).click(),
   ]);
   const files = new Map(
     Object.entries(unzipSync(await readFile(await file.path()))).map(([path, data]) => [
@@ -19,6 +19,20 @@ async function download(page: Page, app: FrameLocator) {
     ]),
   );
   return { name: file.suggestedFilename(), files, location: await file.path() };
+}
+
+const keys = (host: ForgeHost, prefix: string) =>
+  [...host.store.data.keys()].filter((key) => key.startsWith(prefix));
+
+/** Fails the test if a download starts although it must not. */
+async function expectNoDownload(page: Page, action: () => Promise<void>) {
+  let started = false;
+  const listen = () => (started = true);
+  page.on('download', listen);
+  await action();
+  await page.waitForTimeout(300);
+  page.off('download', listen);
+  expect(started).toBe(false);
 }
 
 async function expectAccessible(page: Page) {
@@ -70,13 +84,13 @@ test('creates, downloads and records a verifiable package', async ({ host, page 
   // The preparer, and only the preparer, learns exactly what was held back.
   const [report] = await Promise.all([
     page.waitForEvent('download'),
-    app.getByRole('link', { name: 'Download the internal report' }).click(),
+    app.getByRole('button', { name: 'Download the internal report' }).click(),
   ]);
   expect(await readFile(await report.path(), 'utf8')).toContain('DEMO-4');
 
   await app.getByRole('button', { name: 'History' }).click();
   await expect(app.getByRole('cell', { name: /March handover/ })).toBeVisible();
-  await expect(app.getByRole('cell', { name: 'Complete' })).toBeVisible();
+  await expect(app.getByRole('cell', { name: 'Complete', exact: true })).toBeVisible();
   // Nothing from the work items may reach storage.
   const stored = JSON.stringify([...host.store.data]);
   for (const content of ['DEMO-1', 'Checkout flow', 'acceptance-report', 'acc-1']) {
@@ -171,19 +185,215 @@ test('retries damaged downloads and lost sessions', async ({ host }) => {
   await expect(app.getByRole('heading', { name: 'The package is complete' })).toBeVisible();
 });
 
-test('asks for a new access check when the package is old', async ({ host, page }) => {
-  await page.clock.install();
+const WITHDRAWN = { name: 'This package can no longer be downloaded' };
+
+for (const [name, change] of [
+  ['access to a work item is lost', (host) => (host.jira.issues[0].onlyFor = ['x'])],
+  ['a comment becomes internal', (host) => (host.jira.issues[0].comments![0].jsdPublic = false)],
+  ['a file is no longer readable', (host) => (host.jira.issues[0].files![0].contentDenied = true)],
+  [
+    'a work item is edited',
+    (host) => (host.jira.issues[0].updated = '2026-12-02T09:00:00.000+0000'),
+  ],
+] as [string, (host: ForgeHost) => void][]) {
+  test(`discards a finished package when ${name}`, async ({ host, page }) => {
+    const app = await host.open();
+    await toReview(app);
+    await create(app);
+    const button = app.getByRole('button', { name: 'Download package' });
+    await expect(button).toBeVisible();
+    await download(page, app);
+    change(host);
+    await expectNoDownload(page, async () => {
+      await button.click();
+      await expect(app.getByRole('heading', WITHDRAWN)).toBeFocused();
+    });
+    await expect(button).toHaveCount(0);
+    await expectAccessible(page);
+
+    await app.getByRole('button', { name: 'Build again' }).click();
+    await expect(button).toBeVisible();
+    await download(page, app);
+    await app.getByRole('button', { name: 'History' }).click();
+    await app.getByText('Packages and sharing').click();
+    await expect(app.getByText(/^Package 2 Current/)).toBeVisible();
+    await expect(app.getByText(/^Package 1 Withdrawn/)).toBeVisible();
+  });
+}
+
+test('checks plan, rules, person and backend before a download', async ({ host, page }) => {
+  const policy = {
+    schemaVersion: 1,
+    version: 1,
+    allowRestricted: false,
+    blockedFieldIds: [] as string[],
+    maxIssues: 2000,
+    maxFileBytes: 50 * 1024 * 1024,
+    historyRetentionDays: 90,
+    updatedAt: null,
+  };
+  host.environment = 'PRODUCTION';
+  host.license = { active: true };
+  host.use(manyIssues(12));
   const app = await host.open();
   await toReview(app);
   await create(app);
-  await expect(app.getByRole('link', { name: 'Download package' })).toBeVisible();
-  host.jira.issues[0].onlyFor = ['someone-else'];
-  await page.clock.fastForward('31:00');
-  await expect(app.getByRole('link', { name: 'Download package' })).toHaveCount(0);
-  await app.getByRole('button', { name: 'Check access and rebuild' }).click();
-  await expect(app.getByRole('heading', { name: 'The package is partial' })).toBeVisible();
-  const { files } = await download(page, app);
-  expect([...files.keys()]).not.toContain('issues/DEMO-1.html');
+  const button = app.getByRole('button', { name: 'Download package' });
+  const refused = async (again: boolean) => {
+    await expectNoDownload(page, async () => {
+      await button.click();
+      await expect(app.getByRole('alert')).toBeVisible();
+    });
+    await expect(app.getByRole('heading', WITHDRAWN)).toHaveCount(again ? 1 : 0);
+    if (again) {
+      await app.getByRole('button', { name: 'Build again' }).click();
+      // Permission is asked for again before anything is built, and is still refused.
+      await expect(app.getByRole('heading', { name: 'Export paused' })).toBeVisible();
+    }
+  };
+  const proceed = async () => {
+    await app.getByRole('button', { name: 'Continue export' }).click();
+    await expect(button).toBeVisible();
+  };
+
+  // Trouble that may pass keeps the package but hands nothing over.
+  host.store.failing = true;
+  await refused(false);
+  host.store.failing = false;
+  host.exportsPaused = true;
+  await refused(false);
+  host.exportsPaused = false;
+  host.jira.signedOut = true;
+  await refused(false);
+  host.jira.signedOut = false;
+  await download(page, app);
+
+  await host.store.set('policy', { ...policy, blockedFieldIds: ['status'] });
+  await refused(true);
+  await host.store.set('policy', policy);
+  await proceed();
+
+  host.license = { active: false };
+  await refused(true);
+  host.license = { active: true };
+  await proceed();
+
+  host.accountId = 'acc-2';
+  await refused(true);
+  host.accountId = 'acc-1';
+  await proceed();
+  await download(page, app);
+});
+
+test('checks again for every part and for the internal report', async ({ host, page }) => {
+  // Without a subscription, five files of 5 MB do not fit into one part.
+  host.environment = 'PRODUCTION';
+  host.use(manyIssues(5, 5 * 1024 * 1024));
+  // One file too large for this plan, so that there is something to report.
+  host.jira.issues[0].files!.push({
+    id: '77',
+    filename: 'too-large.bin',
+    bytes: bytesOf('x'),
+    reportedSize: 6 * 1024 * 1024,
+  });
+  const app = await host.open();
+  await toReview(app);
+  await create(app);
+  await expect(app.getByRole('button', { name: 'Download part 1 of 2' })).toBeVisible();
+  const one = await download(page, app, 'Download part 1 of 2');
+  const two = await download(page, app, 'Download part 2 of 2');
+  for (const { location } of [one, two]) {
+    expect((await readFile(location)).length).toBeLessThanOrEqual(25 * 1024 * 1024);
+  }
+  expect(
+    execFileSync('node', ['scripts/verify-package.mjs', one.location, two.location], {
+      encoding: 'utf8',
+    }),
+  ).toMatch(/^Intact/);
+
+  host.jira.issues[2].onlyFor = ['someone-else'];
+  await expectNoDownload(page, async () => {
+    await app.getByRole('button', { name: 'Download the internal report' }).click();
+    await expect(app.getByRole('heading', WITHDRAWN)).toBeVisible();
+  });
+});
+
+test('registers a package late if the backend was away when it was made', async ({
+  host,
+  page,
+}) => {
+  host.fileDelayMs = 300;
+  const app = await host.open();
+  await toReview(app);
+  await create(app);
+  await expect(app.getByText('Downloading files')).toBeVisible();
+  host.store.failing = true;
+  await expect(app.getByText('The download did not start')).toBeVisible();
+  host.store.failing = false;
+  await download(page, app);
+  await app.getByRole('button', { name: 'History' }).click();
+  await expect(app.getByRole('cell', { name: 'Complete', exact: true })).toBeVisible();
+});
+
+test('ends a running export when the user deletes their data', async ({ host }) => {
+  host.use(manyIssues(12));
+  host.fileDelayMs = 400;
+  const app = await host.open();
+  await toReview(app);
+  await create(app);
+  await expect(app.getByText('Downloading files')).toBeVisible();
+  await app.getByRole('button', { name: 'Plan and data' }).click();
+  await app.getByRole('button', { name: 'Delete my presets and history' }).click();
+  await app.getByRole('button', { name: 'Delete my data' }).click();
+  await expect(app.getByText('Your presets and history were deleted')).toBeVisible();
+  const files = () => host.jira.calls.filter((call) => call.path.includes('/content/')).length;
+  const before = files();
+  await app.getByRole('button', { name: 'New handover' }).click();
+  await expect(app.getByRole('heading', { name: 'Choose work items' })).toBeVisible();
+  await expect(app.getByText('Export in progress')).toHaveCount(0);
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  // Requests already sent cannot be recalled, but no new ones follow.
+  expect(files() - before).toBeLessThanOrEqual(3);
+  expect(keys(host, 'run#')).toEqual([]);
+});
+
+test('shares a record for review without showing content', async ({ host, page }) => {
+  const app = await host.open();
+  await toReview(app);
+  await create(app);
+  await expect(app.getByRole('button', { name: 'Download package' })).toBeVisible();
+  const checksum = await app.locator('.checksum').innerText();
+  await app.getByRole('button', { name: 'History' }).click();
+  await app.getByText('Packages and sharing').click();
+  await app.getByRole('button', { name: 'Share for review' }).click();
+  const dialog = app.getByRole('dialog', { name: 'Review code' });
+  const code = await dialog.locator('.checksum').innerText();
+  await expectAccessible(page);
+  await dialog.getByRole('button', { name: 'Done' }).click();
+
+  // Another person on the same site.
+  host.accountId = 'acc-2';
+  await app.getByRole('button', { name: 'Presets' }).click();
+  await app.getByRole('button', { name: 'History' }).click();
+  await expect(app.getByText('No exports yet.', { exact: false })).toBeVisible();
+  await app.getByLabel('Review code').fill('nonsense');
+  await app.getByRole('button', { name: 'Open record' }).click();
+  await expect(app.getByLabel('Review code')).toHaveAccessibleDescription(/not a valid/);
+  await app.getByLabel('Review code').fill(code);
+  await app.getByRole('button', { name: 'Open record' }).click();
+  await expect(app.getByRole('heading', { name: 'March handover' })).toBeVisible();
+  await expect(app.getByRole('listitem').getByText(checksum)).toBeVisible();
+  await expectAccessible(page);
+
+  host.accountId = 'acc-1';
+  await app.getByRole('button', { name: 'Presets' }).click();
+  await app.getByRole('button', { name: 'History' }).click();
+  await app.getByText('Packages and sharing').click();
+  await app.getByRole('button', { name: 'Stop sharing' }).click();
+  await expect(app.getByText('Only you can see this record.')).toBeVisible();
+  await app.getByLabel('Review code').fill(code);
+  await app.getByRole('button', { name: 'Open record' }).click();
+  await expect(app.getByLabel('Review code')).toHaveAccessibleDescription(/no longer shared/);
 });
 
 test('explains mistakes next to the input', async ({ host }) => {
@@ -264,13 +474,16 @@ test('deletes the user’s own data on request', async ({ host }) => {
   const app = await host.open();
   await toReview(app);
   await create(app);
-  await expect(app.getByRole('link', { name: 'Download package' })).toBeVisible();
-  expect(host.store.data.size).toBe(1);
+  await expect(app.getByRole('button', { name: 'Download package' })).toBeVisible();
+  expect(keys(host, 'run#')).toHaveLength(1);
   await app.getByRole('button', { name: 'Plan and data' }).click();
   await app.getByRole('button', { name: 'Delete my presets and history' }).click();
   await app.getByRole('button', { name: 'Delete my data' }).click();
   await expect(app.getByText('Your presets and history were deleted')).toBeVisible();
-  expect(host.store.data.size).toBe(0);
+  expect(keys(host, '')).toEqual([expect.stringMatching(/^erased#/)]);
+  // The package went with the record of it, so it cannot be downloaded any more.
+  await app.getByRole('button', { name: 'New handover' }).click();
+  await expect(app.getByRole('heading', { name: 'Choose work items' })).toBeVisible();
 });
 
 test('administrators set rules and delete all data', async ({ host, page }) => {
@@ -289,6 +502,7 @@ test('administrators set rules and delete all data', async ({ host, page }) => {
     blockedFieldIds: ['customfield_10020'],
     maxFileBytes: 20 * 1024 * 1024,
   });
+  await expect(app.getByText('Nobody has exported anything yet.')).toBeVisible();
   await expectAccessible(page);
 
   await app.getByRole('button', { name: 'Delete all data' }).click();
@@ -299,7 +513,7 @@ test('administrators set rules and delete all data', async ({ host, page }) => {
   await dialog.getByRole('button', { name: 'Delete all data' }).click();
   await dialog.getByRole('button', { name: 'Close' }).click();
   await expect(app.getByLabel(/Let people include restricted content/)).not.toBeChecked();
-  expect(host.store.data.size).toBe(0);
+  expect(keys(host, '')).toEqual(['erased#site']);
 });
 
 test('recovers when the backend is unavailable at start', async ({ host }) => {
@@ -336,7 +550,7 @@ test('works with the keyboard alone', async ({ host, page }) => {
   await expect(app.getByRole('dialog')).toHaveCount(0);
   await expect(app.getByRole('button', { name: 'Save as preset' })).toBeFocused();
   await app.getByRole('button', { name: 'Create package' }).press('Enter');
-  await expect(app.getByRole('link', { name: 'Download package' })).toBeVisible();
+  await expect(app.getByRole('button', { name: 'Download package' })).toBeVisible();
 });
 
 for (const dark of [false, true]) {
@@ -371,7 +585,7 @@ for (const dark of [false, true]) {
       await check();
       await app.getByRole('button', { name: 'Review', exact: true }).click();
       await create(app);
-      await expect(app.getByRole('link', { name: 'Download package' })).toBeVisible();
+      await expect(app.getByRole('button', { name: 'Download package' })).toBeVisible();
       await check();
       for (const view of ['History', 'Presets', 'Plan and data', 'Help']) {
         await app.getByRole('button', { name: view, exact: true }).click();
@@ -393,4 +607,28 @@ test('handles a large export in the browser', async ({ host, page }) => {
   });
   const { files } = await download(page, app);
   expect([...files.keys()].filter((path) => path.startsWith('attachments/'))).toHaveLength(500);
+});
+
+test('exports files of 1, 10, 25 and 50 MB intact', async ({ host, page }) => {
+  test.setTimeout(120_000);
+  const MB = 1024 * 1024;
+  const issues = manyIssues(1);
+  // Random bytes, so that no step can profit from repetition.
+  issues[0].files = [1, 10, 25, 50].map((size) => ({
+    id: String(size),
+    filename: `${size}-mb.bin`,
+    bytes: new Uint8Array(randomBytes(size * MB)),
+  }));
+  host.use(issues);
+  const app = await host.open();
+  await toReview(app);
+  await create(app);
+  await expect(app.getByRole('heading', { name: 'The package is complete' })).toBeVisible({
+    timeout: 90_000,
+  });
+  const { files } = await download(page, app);
+  const sha = (data: Uint8Array) => createHash('sha256').update(data).digest('hex');
+  for (const { id, filename, bytes } of issues[0].files) {
+    expect(sha(files.get(`attachments/DEMO-1/${id}-${filename}`)!)).toBe(sha(bytes));
+  }
 });

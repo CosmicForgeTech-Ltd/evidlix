@@ -17,7 +17,11 @@ export interface RenderContext {
 
 const MAX_DEPTH = 60;
 const str = (value: unknown) => (typeof value === 'string' ? value : '');
-const isNode = (value: unknown): value is Node => typeof value === 'object' && value !== null;
+const isNode = (value: unknown): value is Node =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+const TOO_DEEP = '[Content nested too deeply to display]';
+const NOT_SHOWN = '[Some content cannot be shown outside Jira]';
+const EMBEDDED = '[Embedded file]';
 
 /**
  * Renders Atlassian Document Format to HTML.
@@ -27,7 +31,10 @@ const isNode = (value: unknown): value is Node => typeof value === 'object' && v
  */
 export function adfToHtml(value: unknown, context: RenderContext = {}): string {
   if (typeof value === 'string') return paragraphs(value);
-  if (!isNode(value)) return '';
+  if (!isNode(value) || value.type !== 'doc') {
+    context.onUnsupported?.('text in an unknown format');
+    return `<p class="note">${NOT_SHOWN}</p>`;
+  }
   return render(value, context, 0);
 }
 
@@ -42,16 +49,23 @@ export function paragraphs(text: string): string {
 function render(node: Node, context: RenderContext, depth: number): string {
   if (depth > MAX_DEPTH) {
     context.onUnsupported?.('content nested too deeply');
-    return '<p class="note">[Content nested too deeply to display]</p>';
+    return `<p class="note">${TOO_DEEP}</p>`;
   }
   const attrs = node.attrs ?? {};
-  const inner = () =>
-    Array.isArray(node.content)
-      ? node.content
-          .filter(isNode)
-          .map((child) => render(child, context, depth + 1))
-          .join('')
-      : '';
+  const inner = () => {
+    if (node.content === undefined) return '';
+    if (!Array.isArray(node.content)) {
+      context.onUnsupported?.('damaged content');
+      return `<span class="note">${NOT_SHOWN}</span>`;
+    }
+    return node.content
+      .map((child: unknown) => {
+        if (isNode(child)) return render(child, context, depth + 1);
+        context.onUnsupported?.('damaged content');
+        return `<span class="note">${NOT_SHOWN}</span>`;
+      })
+      .join('');
+  };
   const wrap = (tag: string, open = '') => `<${tag}${open}>${inner()}</${tag}>`;
 
   switch (node.type) {
@@ -115,9 +129,11 @@ function render(node: Node, context: RenderContext, depth: number): string {
       return html(str(attrs.text) || str(attrs.shortName));
     case 'date': {
       const time = Number(attrs.timestamp);
-      return Number.isFinite(time) && Math.abs(time) < 8.64e15
-        ? new Date(time).toISOString().slice(0, 10)
-        : '';
+      if (attrs.timestamp !== undefined && Math.abs(time) < 8.64e15) {
+        return new Date(time).toISOString().slice(0, 10);
+      }
+      context.onUnsupported?.('date without a value');
+      return `<span class="note">${NOT_SHOWN}</span>`;
     }
     case 'status':
       return `<span class="tag">${html(str(attrs.text))}</span>`;
@@ -127,12 +143,13 @@ function render(node: Node, context: RenderContext, depth: number): string {
     case 'embedCard':
       return `<p>${link(str(attrs.url), context)}</p>`;
     case 'media':
+      if (attrs.type === 'external') return `<p>${link(str(attrs.url), context)}</p>`;
       return '<p class="note">[Embedded file: see the files section if it was included]</p>';
     case 'mediaInline':
       return '<span class="note">[Embedded file]</span>';
     default:
       context.onUnsupported?.(str(node.type) || 'unknown');
-      return `<div class="note">[Some content cannot be shown outside Jira]</div>${inner()}`;
+      return `<div class="note">${NOT_SHOWN}</div>${inner()}`;
   }
 }
 
@@ -160,7 +177,15 @@ const MARK_TAGS: Record<string, string> = {
   underline: 'u',
 };
 
+/** Marks that change only the look of text or belong to the Jira editor. */
+const COSMETIC = new Set(
+  'textColor backgroundColor alignment indentation fontSize annotation border breakout dataConsumer fragment'.split(
+    ' ',
+  ),
+);
+
 function marks(node: Node, context: RenderContext): string {
+  if (typeof node.text !== 'string') context.onUnsupported?.('text without a value');
   let out = html(str(node.text));
   for (const mark of node.marks ?? []) {
     const tag = MARK_TAGS[mark.type ?? ''];
@@ -169,6 +194,9 @@ function marks(node: Node, context: RenderContext): string {
       const name = mark.attrs?.type === 'sup' ? 'sup' : 'sub';
       out = `<${name}>${out}</${name}>`;
     } else if (mark.type === 'link') out = link(str(mark.attrs?.href), context, out);
+    else if (!COSMETIC.has(mark.type ?? '')) {
+      context.onUnsupported?.(`formatting "${mark.type ?? 'unknown'}"`);
+    }
   }
   return out;
 }
@@ -185,11 +213,18 @@ const BLOCKS = new Set([
   'blockCard',
 ]);
 
-/** Plain text for spreadsheet cells. */
+/** Nodes whose text is simply the text inside them. */
+const CONTAINERS = new Set(
+  'doc layoutSection layoutColumn mediaGroup mediaSingle bodiedSyncBlock paragraph caption heading bulletList orderedList listItem taskList decisionList taskItem blockTaskItem decisionItem blockquote codeBlock panel expand nestedExpand rule table tableRow tableHeader tableCell'.split(
+    ' ',
+  ),
+);
+
+/** Plain text for spreadsheet cells. It marks the same gaps as the HTML. */
 export function adfToText(value: unknown): string {
   if (typeof value === 'string') return value;
   const walk = (node: Node, depth: number): string => {
-    if (depth > MAX_DEPTH) return '';
+    if (depth > MAX_DEPTH) return TOO_DEEP;
     const attrs = node.attrs ?? {};
     let out: string;
     switch (node.type) {
@@ -211,8 +246,12 @@ export function adfToText(value: unknown): string {
         const time = Number(attrs.timestamp);
         return Number.isFinite(time) && Math.abs(time) < 8.64e15
           ? new Date(time).toISOString().slice(0, 10)
-          : '';
+          : NOT_SHOWN;
       }
+      case 'media':
+        return `${attrs.type === 'external' ? str(attrs.url) : EMBEDDED}\n`;
+      case 'mediaInline':
+        return EMBEDDED;
       default:
         out = Array.isArray(node.content)
           ? node.content
@@ -220,6 +259,7 @@ export function adfToText(value: unknown): string {
               .map((child) => walk(child, depth + 1))
               .join(node.type === 'tableRow' ? '\t' : '')
           : '';
+        if (!CONTAINERS.has(node.type ?? '')) out = `${NOT_SHOWN} ${out}`;
     }
     return BLOCKS.has(node.type ?? '') ? `${out}\n` : out;
   };
