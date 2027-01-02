@@ -1,5 +1,5 @@
 name: Register Evidlix once
-# One-time bootstrap. Never deploys, installs, accepts terms or changes Marketplace.
+# One-time bootstrap. Never deploys, installs or changes Marketplace. Owner authorized the terms acceptance.
 on:
   push:
     branches: [staging]
@@ -12,7 +12,7 @@ concurrency:
 jobs:
   register:
     if: >-
-      github.ref == 'refs/heads/staging' && github.run_attempt == 1 && github.event.head_commit.message == 'chore(staging): bootstrap Evidlix Forge registration'
+      github.ref == 'refs/heads/staging' && github.run_attempt == 1 && github.event.head_commit.message == 'chore(staging): register Evidlix with authorized terms'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: staging
@@ -44,8 +44,8 @@ jobs:
         run: |
           set -eu
           [ -n "$FORGE_EMAIL" ] && [ -n "$FORGE_API_TOKEN" ] || { echo "::error::Forge secrets are missing."; exit 1; }
-          # No --accept-terms; stop if Atlassian requires new consent.
-          forge register Evidlix --developer-space-id "$SPACE" --non-interactive
+          # Owner authorized the Developer Terms, Privacy Policy and excess-usage billing condition.
+          forge register Evidlix --developer-space-id "$SPACE" --non-interactive --accept-terms
       - name: Record only the issued application UUID
         run: |
           python3 - <<'PY'
