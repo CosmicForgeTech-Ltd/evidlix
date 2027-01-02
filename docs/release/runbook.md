@@ -4,17 +4,22 @@
 
 These need the company's Atlassian and GitHub administrators.
 
-1. Create the Atlassian developer account with a company email address and two-step verification. Name a second person with recovery access.
-2. In a copy of this repository run `npx @forge/cli@16.2.0 login`, then `forge register evidlix`. Put the ID it writes into the GitHub variable `EVIDLIX_APP_ID` and restore `manifest.yml`. Do not commit the ID.
-3. In GitHub, create the environments `staging` and `production`. Each needs the secrets `FORGE_EMAIL` and `FORGE_API_TOKEN` and the variable `EVIDLIX_APP_ID`. Staging also needs `FORGE_SITE`, a test site without real data. Add required reviewers to `production` and limit it to `main`.
-4. Protect `main`: pull request, CI passing, no force push. Protect `staging` against force push. Turn on secret scanning and private vulnerability reporting.
+1. Create an Atlassian account with a company email address and two-step verification. In the developer console, create a Developer Space for the company and add a second admin. The first admin also becomes its billing admin. Get approval before adding a payment method.
+2. Create an API token **with scopes** for the app **Forge** at `id.atlassian.com/manage-profile/security/api-tokens`. Install the CLI with `npm install -g @forge/cli@16.2.0` and run `forge login`.
+3. In a copy of this repository run `forge register evidlix` once and choose the company's Developer Space. Do not use `--personal`. Store the UUID it writes to `manifest.yml` somewhere safe, then run `git restore manifest.yml`. Do not commit the ID. Registering again creates a different app.
+4. In GitHub, create the environments `staging` and `production`. Each needs the secrets `FORGE_EMAIL` and `FORGE_API_TOKEN` and the variable `EVIDLIX_APP_ID`. Staging also needs `FORGE_SITE`, a test site without real data. Add required reviewers to `production` and limit it to `main`.
+5. Protect `main`: pull request, CI passing, no force push. Protect `staging` against force push. Turn on secret scanning and private vulnerability reporting.
 
 ## Release to staging
 
-1. Push to `staging` and wait for CI.
-2. Run the **Deploy** workflow from `staging` with environment `staging`.
-3. The first time, install it: `forge install --environment staging --site <site> --product jira --license trial`
+GitHub offers the **Deploy** workflow only once it is on `main`. Until the first release, deploy from a computer:
+
+1. Push to `staging` and wait for CI. Check out that commit with no local changes.
+2. Set `EVIDLIX_APP_ID`, then run `npm ci`, `npm run build`, `forge lint` and `forge deploy --environment staging`.
+3. The first time, install it on a demo site, which Atlassian provides with sample data: `forge install --demo-site --environment staging --product jira --license trial`. Afterwards, upgrade with `forge install --upgrade`.
 4. Work through [acceptance](acceptance.md) and record the result there.
+
+After the first release, run **Deploy** from `staging` with environment `staging` instead of step 2.
 
 ## Release to production
 
