@@ -183,9 +183,21 @@ export class ForgeHost {
 }
 
 export const test = base.extend<{ host: ForgeHost }>({
-  host: async ({ page }, use) => {
+  host: async ({ page }, use, testInfo) => {
     const host = new ForgeHost(page);
     await use(host);
+    if (testInfo.status !== testInfo.expectedStatus && !page.isClosed()) {
+      // Only synthetic fixture pages are used here. Report state without issue content.
+      const state = await page
+        .frameLocator('iframe')
+        .locator('h1,[role="alert"],.progress')
+        .allInnerTexts()
+        .catch(() => []);
+      const actions = host.jira.calls.slice(-6).map((call) => call.path.split('?')[0]);
+      throw new Error(
+        JSON.stringify({ state, actions, workers: host.workers, problems: host.problems }),
+      );
+    }
     expect(host.problems).toEqual([]);
   },
 });
