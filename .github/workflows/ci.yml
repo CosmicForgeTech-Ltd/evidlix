@@ -55,7 +55,11 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
-      - run: npx playwright install --with-deps chromium
+      - run: npx playwright install chromium
+      - name: Install system libraries only if Chromium cannot start
+        run: |
+          node -e "require('playwright').chromium.launch().then(browser => browser.close())" ||
+            npx playwright install-deps chromium
       - run: npm run test:e2e
       - name: Checksum of the built app
         id: checksum
@@ -68,3 +72,28 @@ jobs:
           name: evidlix-${{ github.sha }}
           path: static/app/dist
           retention-days: 90
+
+  compatibility:
+    if: github.event_name == 'push' && github.workflow == 'CI'
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [firefox, webkit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: .nvmrc
+      - run: npm ci
+      - run: npm run build
+      - run: npx playwright install --with-deps ${{ matrix.browser }}
+      - name: Verify primary handover and download
+        run: npm run test:e2e -- --browser=${{ matrix.browser }} -g 'creates, downloads and records'
+      - name: Verify revocation
+        run: npm run test:e2e -- --browser=${{ matrix.browser }} -g 'discards a finished package when access'
+      - name: Verify keyboard navigation
+        run: npm run test:e2e -- --browser=${{ matrix.browser }} -g 'works with the keyboard alone'

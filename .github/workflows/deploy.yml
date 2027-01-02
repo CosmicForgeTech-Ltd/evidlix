@@ -46,6 +46,8 @@ jobs:
     needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      version: ${{ steps.eligibility.outputs.version }}
     # Holds the credentials. Production must also have required reviewers.
     environment: ${{ inputs.environment || 'staging' }}
     env:
@@ -79,35 +81,77 @@ jobs:
           exit 1
       - run: npm install --global @forge/cli@16.2.0
       - run: forge settings set usage-analytics false
-      - name: Deploy tested revision and verify existing installation
+      - name: Native manifest validation and Forge lint
+        env:
+          FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
+          FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
+        run: |
+          test -n "$FORGE_EMAIL" && test -n "$FORGE_API_TOKEN" || exit 1
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code HEAD
+          forge lint --non-interactive
+      - name: Confirm existing Jira installation
+        if: env.TARGET == 'staging'
+        env:
+          FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
+          FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
+        shell: bash
+        run: |
+          installation() {
+            forge install list -e staging --json --non-interactive |
+              jq -er --arg site "$SITE" '[.[] | select(.site == $site and (.product | ascii_downcase | contains("jira")))] | select(length == 1) | .[0] | select(.id != null)'
+          }
+          original=$(installation | jq -er .id)
+          echo "::add-mask::$original"
+          echo "ORIGINAL_INSTALLATION=$original" >> "$GITHUB_ENV"
+      - name: Bundle TypeScript and deploy
+        env:
+          FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
+          FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
+        run: |
+          echo "DEPLOY_START=$(date -u +%FT%TZ)" >> "$GITHUB_ENV"
+          forge deploy --environment "$TARGET" --non-interactive
+      - name: Confirm successful deployment in this release window
         env:
           FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
           FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
           BUILD: ${{ needs.test.outputs.build }}
         shell: bash
         run: |
-          set -euo pipefail
-          test -n "$FORGE_EMAIL" && test -n "$FORGE_API_TOKEN" || exit 1
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          git diff --exit-code HEAD
-          forge lint --non-interactive
+          forge deploy list -e "$TARGET" --since "$DEPLOY_START" --json --non-interactive |
+            jq -e 'length > 0 and .[0].status == "Success"' >/dev/null
+          echo "Deployed $GITHUB_SHA (UI build $BUILD) to $TARGET. Live smoke test required." >> "$GITHUB_STEP_SUMMARY"
+      - name: Upgrade if needed and verify installation continuity
+        if: env.TARGET == 'staging'
+        env:
+          FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
+          FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
+        shell: bash
+        run: |
           installation() {
             forge install list -e staging --json --non-interactive |
               jq -er --arg site "$SITE" '[.[] | select(.site == $site and (.product | ascii_downcase | contains("jira")))] | select(length == 1) | .[0] | select(.id != null)'
           }
-          if [[ "$TARGET" == staging ]]; then
-            original=$(installation | jq -er .id)
+          installed=$(installation)
+          if ! jq -e '.status == "Up-to-date"' <<< "$installed" >/dev/null; then
+            forge install --upgrade --environment staging --site "$SITE" --product jira --non-interactive
           fi
-          since=$(date -u +%FT%TZ)
-          forge deploy --environment "$TARGET" --non-interactive
-          if [[ "$TARGET" == staging ]]; then
-            if ! installation | jq -e '.status == "Up-to-date"' >/dev/null; then
-              forge install --upgrade --environment staging --site "$SITE" --product jira --non-interactive
-            fi
-            installation | jq -e --arg id "$original" '.id == $id and .status == "Up-to-date"' >/dev/null
-            echo "Existing Jira installation is current and its ID is unchanged." >> "$GITHUB_STEP_SUMMARY"
-          fi
-          forge deploy list -e "$TARGET" --since "$since" --json --non-interactive |
-            jq -e 'length > 0 and .[0].status == "Success"' >/dev/null
-          echo "Deployed $GITHUB_SHA (UI build $BUILD) to $TARGET. Live smoke test required." >> "$GITHUB_STEP_SUMMARY"
-          forge eligibility --environment "$TARGET" --non-interactive
+          installation | jq -e --arg id "$ORIGINAL_INSTALLATION" '.id == $id and .status == "Up-to-date"' >/dev/null
+      - name: Check Runs on Atlassian eligibility
+        id: eligibility
+        env:
+          FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
+          FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
+        shell: bash
+        run: |
+          forge eligibility --environment "$TARGET" --non-interactive | tee "$RUNNER_TEMP/eligibility.txt"
+          grep -Fq 'is eligible for the Runs on Atlassian program' "$RUNNER_TEMP/eligibility.txt"
+          version=$(grep -Eo '[0-9]+[.][0-9]+[.][0-9]+' "$RUNNER_TEMP/eligibility.txt" | tail -1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  evidence:
+    needs: [test, deploy]
+    name: Forge ${{ needs.deploy.outputs.version }} / UI ${{ needs.test.outputs.build }}
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "Live smoke test required for $GITHUB_SHA."
