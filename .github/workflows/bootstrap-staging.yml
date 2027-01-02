@@ -1,5 +1,6 @@
 name: First staging deployment
 # Bootstrap only while the normal manual Deploy workflow is not on main.
+# Retest after the TypeScript resolver packaging compatibility fix.
 on:
   push:
     branches: [staging]
