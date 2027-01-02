@@ -442,6 +442,31 @@ describe('downloads', () => {
     expect(await code('recordRunSummary', summaryOf(open))).toBe(expected);
   });
 
+  it('refuse a package with files larger than the rules now allow', async () => {
+    admin = true;
+    const permit = await ok<RunPermit>('startRun', {
+      ...run,
+      content: { ...content, includeAttachments: true },
+    });
+    await ok(
+      'recordRunSummary',
+      summaryOf(permit, {
+        counts: { ...counts, filesIncluded: 1, bytes: 900 },
+        largestFileBytes: 900,
+      }),
+    );
+    expect(await code('authorizeDownload', packageOf(permit))).toBe('OK');
+    await ok('savePolicy', {
+      version: 0,
+      allowRestricted: false,
+      blockedFieldIds: [],
+      maxIssues: 100,
+      maxFileBytes: 899,
+      historyRetentionDays: 7,
+    });
+    expect(await code('authorizeDownload', packageOf(permit))).toBe('LIMIT_REACHED');
+  });
+
   it('follow the subscription at every step', async () => {
     const lapsed = ctx('alice', {
       license: { active: false, subscriptionEndDate: '2026-11-01T00:00:00Z' },
@@ -575,6 +600,15 @@ describe('review records', () => {
     expect(await open(fourth)).toBe('FORBIDDEN');
     expect(stored('review#')).toEqual([]);
     expect(await open('guess')).toBe('VALIDATION_FAILED');
+  });
+
+  it('stay closed even if the old link could not be removed', async () => {
+    const permit = await finished();
+    const { code: key } = await ok<{ code: string }>('shareRun', permit);
+    const links = [...store.data].filter(([name]) => name.startsWith('review#'));
+    await ok('unshareRun', permit);
+    for (const [name, value] of links) store.data.set(name, value);
+    expect(await code('getSharedRun', { code: key }, bob)).toBe('FORBIDDEN');
   });
 
   it('exist only for exports with a package', async () => {
