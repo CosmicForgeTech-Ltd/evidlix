@@ -1,0 +1,59 @@
+name: Register Evidlix once
+# One-time bootstrap. Never deploys, installs, accepts terms or changes Marketplace.
+on:
+  push:
+    branches: [staging]
+    paths: ['.github/workflows/register-forge-once.yml']
+permissions:
+  contents: read
+concurrency:
+  group: evidlix-registration
+  cancel-in-progress: false
+jobs:
+  register:
+    if: github.ref == 'refs/heads/staging' && github.run_attempt == 1 && github.event.head_commit.message == 'chore(staging): bootstrap Evidlix Forge registration'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: staging
+    steps:
+      - name: Check that registration is needed
+        env:
+          EXISTING_ID: ${{ vars.EVIDLIX_APP_ID }}
+          SPACE: ${{ vars.FORGE_DEVELOPER_SPACE_ID }}
+        run: |
+          set -eu
+          [ -z "$EXISTING_ID" ] || { echo "::error::Already registered. Do not register again."; exit 1; }
+          [ -n "$SPACE" ] || { echo "::error::Missing Developer Space ID."; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: .nvmrc
+      - name: Install official Forge CLI without credentials
+        run: |
+          npm install --global @forge/cli@16.2.0
+          forge settings set usage-analytics false
+      - name: Register under the company Developer Space
+        env:
+          FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
+          FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
+          SPACE: ${{ vars.FORGE_DEVELOPER_SPACE_ID }}
+          EVIDLIX_APP_ID: '00000000-0000-0000-0000-000000000000'
+        run: |
+          set -eu
+          [ -n "$FORGE_EMAIL" ] && [ -n "$FORGE_API_TOKEN" ] || { echo "::error::Forge secrets are missing."; exit 1; }
+          # No --accept-terms; stop if Atlassian requires new consent.
+          forge register Evidlix --developer-space-id "$SPACE" --non-interactive
+      - name: Record only the issued application UUID
+        run: |
+          python3 - <<'PY'
+          import os, re, pathlib
+          data = pathlib.Path('manifest.yml').read_text()
+          match = re.search(r'ari:cloud:ecosystem::app/([0-9a-fA-F-]{36})', data)
+          if not match or match[1] == '00000000-0000-0000-0000-000000000000':
+              raise SystemExit('Registration ID not found; inspect Developer Console before any retry.')
+          print('EVIDLIX_APP_ID=' + match[1])
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              summary.write('Evidlix registered. Set staging variable `EVIDLIX_APP_ID` to `' + match[1] + '`. No deployment performed.\n')
+          PY
