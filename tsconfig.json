@@ -11,8 +11,7 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
     "isolatedModules": true,
-    "skipLibCheck": true,
-    "noEmit": true
+    "skipLibCheck": true
   },
   "include": ["src", "static/app/src", "static/app/vite.config.ts", "tests", "*.ts"]
 }
