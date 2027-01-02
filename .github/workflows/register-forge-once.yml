@@ -11,7 +11,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   register:
-    if: github.ref == 'refs/heads/staging' && github.run_attempt == 1 && github.event.head_commit.message == 'chore(staging): bootstrap Evidlix Forge registration'
+    if: >-
+      github.ref == 'refs/heads/staging' && github.run_attempt == 1 && github.event.head_commit.message == 'chore(staging): bootstrap Evidlix Forge registration'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: staging
